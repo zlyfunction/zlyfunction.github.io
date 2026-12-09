@@ -2501,11 +2501,14 @@
             <h2 class="section-title" data-en="Playground & Interactive Demos" data-zh="互动演示与小作品">Playground &
                 Interactive Demos</h2>
             <div class="misc-grid">
-                <!-- 1. IPC Simulation -->
-                <a class="misc-card" href="./ipc_demo/index.html">
-                    <img class="misc-card-preview" src="./ipc_demo/preview_google.webp"
-                        alt="Soft-body GOOGLE letters falling and piling up" width="560" height="333" loading="lazy"
-                        decoding="async">
+                <!-- 1. Neural soft bodies (NeDO) -->
+                <a class="misc-card" href="./nedo_demo/index.html?scene=jelly_google">
+                    <picture>
+                        <source media="(prefers-reduced-motion: reduce)" srcset="./nedo_demo/preview_jelly_still.webp">
+                        <img class="misc-card-preview" src="./nedo_demo/preview_jelly.webp"
+                            alt="Jelly Google letters dropping onto the floor and wobbling" width="560" height="333"
+                            loading="lazy" decoding="async">
+                    </picture>
                     <div class="misc-card-head">
                         <span class="misc-card-icon misc-card-icon--ipc" aria-hidden="true">
                             <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -2517,19 +2520,19 @@
                             </svg>
                         </span>
                         <p class="misc-card-title">
-                            <span data-en="IPC Simulation" data-zh="IPC 物理模拟">IPC Simulation</span>
+                            <span data-en="Neural Soft Bodies" data-zh="神经网络弹性体">Neural Soft Bodies</span>
                             <svg class="misc-card-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                 stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                 <path d="M7 17 17 7M9 7h8v8" />
                             </svg>
                         </p>
-                        <span class="misc-card-tag">GPU · libuipc</span>
+                        <span class="misc-card-tag">NeDO · learned solver</span>
                     </div>
                     <p class="misc-card-desc"
-                        data-en="Squishy GOOGLE letters, a jelly play button on a trampoline, and draping rods — simulated on GPU with guaranteed zero penetration via libuipc, streamed in 3D."
-                        data-zh="软软的 GOOGLE 字母、弹床上的果冻播放按钮与垂落绳索 —— 基于开源库 libuipc 在 GPU 上模拟、保证零穿透，在浏览器里实时三维交互回放。">
-                        Squishy GOOGLE letters, a jelly play button on a trampoline, and draping rods — simulated on GPU
-                        with guaranteed zero penetration via libuipc, streamed in 3D.</p>
+                        data-en="Jelly letters cut from Google Sans drop, squash and wobble. Every time step is solved by NeDO, a 110K-parameter learned optimizer, and replayed in 3D."
+                        data-zh="用 Google Sans 字形做成的果冻字母落地、压扁、晃动。每一步都由 11 万参数的神经网络优化器 NeDO 求解，在浏览器里三维回放。">
+                        Jelly letters cut from Google Sans drop, squash and wobble. Every time step is solved by NeDO, a
+                        110K-parameter learned optimizer, and replayed in 3D.</p>
                 </a>
 
                 <!-- 2. MPM Snow Simulation -->
@@ -2569,12 +2572,12 @@
                         fracture, marching-cubes surfacing + powder spray, simulated on GPU with Taichi.</p>
                 </a>
 
-                <!-- 3. Cloth Simulation -->
-                <a class="misc-card" href="./cloth.html">
+                <!-- 3. Neural cloth (NeDO) -->
+                <a class="misc-card" href="./nedo_demo/index.html?scene=curtain_reveal">
                     <picture>
-                        <source media="(prefers-reduced-motion: reduce)" srcset="./preview_cloth.webp">
-                        <img class="misc-card-preview" src="./assets/preview_cloth_anim.webp"
-                            alt="A simulated hanging cloth bending and fluttering in the wind" width="560" height="333"
+                        <source media="(prefers-reduced-motion: reduce)" srcset="./nedo_demo/preview_curtain_still.webp">
+                        <img class="misc-card-preview" src="./nedo_demo/preview_curtain.webp"
+                            alt="Blue velvet curtains sliding open to reveal the Google G" width="560" height="333"
                             loading="lazy" decoding="async">
                     </picture>
                     <div class="misc-card-head">
@@ -2590,18 +2593,19 @@
                             </svg>
                         </span>
                         <p class="misc-card-title">
-                            <span data-en="Cloth Simulation" data-zh="布料模拟">Cloth Simulation</span>
+                            <span data-en="Neural Cloth" data-zh="神经网络布料">Neural Cloth</span>
                             <svg class="misc-card-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                                 stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                 <path d="M7 17 17 7M9 7h8v8" />
                             </svg>
                         </p>
-                        <span class="misc-card-tag">Verlet · 2D</span>
+                        <span class="misc-card-tag">NeDO · 110K params</span>
                     </div>
                     <p class="misc-card-desc"
-                        data-en="Poke it, slice it with a knife, switch fabric presets, or blow gusts of wind — an interactive piece of cloth that will not fight back."
-                        data-zh="抓拽、刀割、切换丝绸/亚麻材质或对它吹风 —— 一块任你折腾的实时交互布料。">Poke it, slice it with a knife, switch fabric
-                        presets, or blow gusts of wind — an interactive piece of cloth that will not fight back.</p>
+                        data-en="Four-colour silk flared by a spinning ball, and a velvet curtain that opens on the Google G. Each step is solved by a learned optimizer instead of Newton's method."
+                        data-zh="四色丝绸被旋转的球甩开，丝绒幕布拉开露出 Google G。每一步都由神经网络优化器求解，而不是牛顿法。">
+                        Four-colour silk flared by a spinning ball, and a velvet curtain that opens on the Google G.
+                        Each step is solved by a learned optimizer instead of Newton's method.</p>
                 </a>
 
                 <!-- 4. Pigeon Generator -->
