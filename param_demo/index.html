@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neural Parameterization — Interactive Demo</title>
+  <meta name="description" content="Interactive in-browser Neural Parameterization demo: upload any .obj surface mesh and optimize injective UV parameterizations live.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Google+Sans+Text:wght@400;500;600&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      var t = 'light';
+      try {
+        var saved = localStorage.getItem('theme');
+        if (saved === 'dark' || saved === 'light') t = saved;
+        else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+      } catch (e) {}
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #ffffff;
+      --surface: #ffffff;
+      --surface-alt: #f4f6f9;
+      --surface-pill: #f1f3f4;
+      --text: #202124;
+      --text-secondary: #5f6368;
+      --text-tertiary: #80868b;
+      --border: #dadce0;
+      --border-light: #e8eaed;
+      --accent: #1a73e8;
+      --accent-hover: #1765cc;
+      --accent-soft: #e8f0fe;
+      --ok: #137333;
+      --ok-bg: #e6f4ea;
+      --warn: #c5221f;
+      --warn-bg: #fce8e6;
+      --shadow: 0 2px 10px rgba(60, 64, 67, 0.12);
+      --glass: rgba(255, 255, 255, 0.88);
+      --font-display: 'Google Sans', 'Roboto', system-ui, -apple-system, sans-serif;
+      --font-sans: 'Google Sans Text', 'Roboto', system-ui, -apple-system, sans-serif;
+      --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #181a1e;
+      --surface: #202227;
+      --surface-alt: #1a1c20;
+      --surface-pill: #2c2f36;
+      --text: #e8eaed;
+      --text-secondary: #9aa0a6;
+      --text-tertiary: #80868b;
+      --border: #3c4043;
+      --border-light: #2d3036;
+      --accent: #8ab4f8;
+      --accent-hover: #aecbfa;
+      --accent-soft: rgba(138, 180, 248, 0.16);
+      --ok: #81c995;
+      --ok-bg: rgba(129, 201, 149, 0.14);
+      --warn: #f28b82;
+      --warn-bg: rgba(242, 139, 130, 0.16);
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+      --glass: rgba(32, 34, 39, 0.88);
+    }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      width: 100vw;
+    }
+
+    /* ── Top Header Bar ── */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-light);
+      z-index: 20;
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 500;
+      transition: all 0.15s;
+      white-space: nowrap;
+    }
+    .back-link:hover {
+      color: var(--text);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+    .title-group h1 {
+      font-family: var(--font-display);
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+    .title-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .icon-btn:hover {
+      color: var(--text);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .upload-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    [data-theme="dark"] .upload-btn { color: #181a1e; font-weight: 600; }
+    .upload-btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+    /* ── Preset & Telemetry Toolbar ── */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      padding: 8px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-light);
+      z-index: 15;
+      flex-shrink: 0;
+    }
+
+    .presets {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .toolbar-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-right: 4px;
+    }
+
+    .preset-chip {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.14s;
+      white-space: nowrap;
+    }
+    .preset-chip:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .preset-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .telemetry {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .stat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--surface-pill);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+    }
+    .stat-pill .pill-lbl {
+      font-family: var(--font-sans);
+      color: var(--text-tertiary);
+      font-size: 11px;
+    }
+    .stat-pill .pill-val {
+      color: var(--text);
+      font-weight: 500;
+    }
+    .stat-pill .pill-val.ok {
+      color: var(--ok);
+      font-weight: 600;
+    }
+    .stat-pill .pill-val.warn {
+      color: var(--warn);
+      font-weight: 600;
+    }
+
+    /* ── Split Main Stage ── */
+    .stage {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      min-height: 0;
+      position: relative;
+      background: var(--surface-alt);
+    }
+
+    .pane {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .pane + .pane {
+      border-left: 1px solid var(--border-light);
+    }
+
+    #view3d, #uvCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #view3d canvas {
+      width: 100% !important;
+      height: 100% !important;
+      display: block;
+    }
+    #uvCanvas { cursor: grab; touch-action: none; }
+    #uvCanvas:active { cursor: grabbing; }
+
+    .pane-badge {
+      position: absolute;
+      top: 12px;
+      left: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--glass);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid var(--border-light);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      pointer-events: none;
+      box-shadow: var(--shadow);
+    }
+    .pane-badge .sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 400;
+    }
+
+    .pane-hint {
+      position: absolute;
+      bottom: 12px;
+      left: 14px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      background: var(--glass);
+      backdrop-filter: blur(8px);
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border-light);
+      pointer-events: none;
+    }
+
+    /* Colorbar legend inside 2D UV pane */
+    .colorbar-card {
+      position: absolute;
+      top: 12px;
+      right: 14px;
+      padding: 8px 11px;
+      border-radius: 12px;
+      background: var(--glass);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-light);
+      box-shadow: var(--shadow);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      pointer-events: none;
+      width: 162px;
+    }
+    .colorbar-title {
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 5px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .colorbar-grad {
+      height: 8px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #fef9db 0%, #fee391 22%, #feb24c 48%, #f0632b 72%, #cb181d 88%, #800026 100%);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    .colorbar-ticks {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 3px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+    }
+
+    /* Live Sparkline card */
+    .spark-card {
+      position: absolute;
+      bottom: 12px;
+      right: 14px;
+      padding: 8px 12px 6px;
+      border-radius: 12px;
+      background: var(--glass);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-light);
+      box-shadow: var(--shadow);
+      width: 256px;
+      pointer-events: none;
+    }
+    .spark-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      margin-bottom: 2px;
+    }
+    .spark-title { font-weight: 600; color: var(--text); }
+    .spark-legend {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      display: flex;
+      gap: 8px;
+    }
+    .leg-cur { color: var(--accent); }
+    .leg-prev { color: var(--text-tertiary); }
+
+    /* ── Bottom Control Dock ── */
+    footer.controls-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      padding: 10px 18px;
+      background: var(--surface);
+      border-top: 1px solid var(--border-light);
+      z-index: 20;
+      flex-shrink: 0;
+    }
+
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.14s;
+      white-space: nowrap;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      min-width: 112px;
+    }
+    [data-theme="dark"] .btn-primary { color: #181a1e; font-weight: 600; }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #fff;
+    }
+    [data-theme="dark"] .btn-primary:hover { color: #181a1e; }
+    .btn-primary.running {
+      background: var(--surface-pill);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    select {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .shade-btn {
+      height: 30px;
+      padding: 0 10px;
+      border: none;
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .shade-btn + .shade-btn { border-left: 1px solid var(--border); }
+    .shade-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .chk-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+    .chk-pill input { accent-color: var(--accent); cursor: pointer; }
+
+    .range-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .range-wrap input[type="range"] {
+      width: 68px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Status Toast */
+    #statusToast {
+      position: fixed;
+      bottom: 112px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: var(--shadow);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.2s ease;
+      z-index: 60;
+      max-width: min(560px, 90vw);
+      text-align: center;
+    }
+    #statusToast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    #statusToast.error {
+      background: var(--warn);
+      color: #fff;
+      pointer-events: auto;
+    }
+
+    /* Drag-and-drop overlay */
+    #dropOverlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(26, 115, 232, 0.14);
+      backdrop-filter: blur(6px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s;
+    }
+    #dropOverlay.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .drop-box {
+      padding: 36px 48px;
+      border-radius: 24px;
+      border: 2px dashed var(--accent);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      text-align: center;
+    }
+    .drop-box h2 {
+      font-family: var(--font-display);
+      font-size: 20px;
+      margin-bottom: 6px;
+    }
+    .drop-box p {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    @media (max-width: 900px) {
+      .stage { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+      .pane + .pane { border-left: none; border-top: 1px solid var(--border-light); }
+      .title-tag { display: none; }
+      .spark-card { width: 196px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <a class="back-link" href="../index.html#misc">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="14" height="14">
+            <path d="M19 12H5M12 19l-7-7 7-7"/>
+          </svg>
+          <span data-en="Home" data-zh="返回主页">Home</span>
+        </a>
+        <div class="title-group">
+          <h1 data-en="Neural Parameterization" data-zh="神经网络参数化">Neural Parameterization</h1>
+          <span class="title-tag" data-en="Live In-Browser · Matrix-Free Multigrid" data-zh="浏览器端实时求解 · 无矩阵多重网格">Live In-Browser · Matrix-Free Multigrid</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <input id="objFileInput" type="file" accept=".obj" hidden>
+        <button id="btnUpload" class="upload-btn" title="Upload a disk or closed genus-0 .obj triangle mesh">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="14" height="14">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <span data-en="Upload .OBJ" data-zh="上传 .OBJ">Upload .OBJ</span>
+        </button>
+        <button id="btnLang" class="icon-btn" title="Toggle language">中文</button>
+        <button id="btnTheme" class="icon-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="presets">
+        <span class="toolbar-label" data-en="Meshes" data-zh="示例网格">Meshes</span>
+        <button class="preset-chip active" data-preset="spot">Spot (5.9K)</button>
+        <button class="preset-chip" data-preset="ogre">Ogre (5.1K)</button>
+        <button class="preset-chip" data-preset="bunny">Bunny (18.6K)</button>
+        <button class="preset-chip" data-preset="slit_saddle" data-en="Slit-Saddle (Bijective)" data-zh="切缝马鞍面 (全局双射)">Slit-Saddle (Bijective)</button>
+        <button class="preset-chip" data-preset="deep_dome" data-en="Deep Dome" data-zh="深穹顶">Deep Dome</button>
+        <button class="preset-chip" data-preset="gaussian_peaks" data-en="Gaussian Peaks" data-zh="多峰曲面">Gaussian Peaks</button>
+        <button class="preset-chip" data-preset="flip_patch" data-en="Flip Patch (Untangle)" data-zh="折叠片 (解缠绕)">Flip Patch (Untangle)</button>
+      </div>
+
+      <div class="telemetry">
+        <div class="stat-pill"><span class="pill-lbl" data-en="Iter" data-zh="迭代">Iter</span><span id="statIter" class="pill-val">0</span></div>
+        <div class="stat-pill"><span class="pill-lbl" data-en="Energy" data-zh="能量">Energy</span><span id="statEnergy" class="pill-val">—</span></div>
+        <div class="stat-pill"><span class="pill-lbl" data-en="Flips" data-zh="翻转">Flips</span><span id="statFlips" class="pill-val ok">0</span></div>
+        <div class="stat-pill"><span class="pill-lbl" data-en="Crossings" data-zh="自交">Crossings</span><span id="statCross" class="pill-val ok">0</span></div>
+        <div class="stat-pill"><span class="pill-lbl" data-en="Speed" data-zh="耗时">Speed</span><span id="statSpeed" class="pill-val">—</span></div>
+      </div>
+    </div>
+
+    <main class="stage">
+      <section class="pane">
+        <div id="view3d"></div>
+        <div class="pane-badge">
+          <span data-en="3D Surface" data-zh="3D 曲面">3D Surface</span>
+          <span id="meshInfoBadge" class="sub">Loading...</span>
+        </div>
+        <div class="pane-hint" data-en="Drag to orbit · Scroll to zoom · Drop any .obj file here" data-zh="左键旋转 · 滚轮缩放 · 可直接拖入任意 .obj 网格">Drag to orbit · Scroll to zoom · Drop any .obj file here</div>
+      </section>
+
+      <section class="pane">
+        <canvas id="uvCanvas"></canvas>
+        <div class="pane-badge">
+          <span data-en="2D UV Parameterization" data-zh="2D UV 参数化">2D UV Parameterization</span>
+        </div>
+        <div class="colorbar-card">
+          <div class="colorbar-title">
+            <span data-en="Distortion" data-zh="扭曲度">Distortion</span>
+            <span style="color:#e91e63;" data-en="■ Flipped" data-zh="■ 翻转">■ Flipped</span>
+          </div>
+          <div class="colorbar-grad"></div>
+          <div class="colorbar-ticks"><span>2.0 (ideal)</span><span>4.0</span><span>10+</span></div>
+        </div>
+        <div class="spark-card">
+          <div class="spark-head">
+            <span class="spark-title" data-en="Energy Convergence (log)" data-zh="能量收敛曲线 (对数)">Energy Convergence (log)</span>
+            <div id="sparkLegend" class="spark-legend"></div>
+          </div>
+          <svg id="sparkSvg" viewBox="0 0 230 64" width="230" height="64"></svg>
+        </div>
+        <div class="pane-hint" data-en="Drag to pan · Scroll to zoom · Double-click to fit" data-zh="拖拽平移 · 滚轮缩放 · 双击自适应居中">Drag to pan · Scroll to zoom · Double-click to fit</div>
+      </section>
+    </main>
+
+    <footer class="controls-bar">
+      <div class="ctrl-group">
+        <button id="btnPlay" class="btn btn-primary"></button>
+        <button id="btnStep" class="btn" data-en="Step +1" data-zh="单步 +1">Step +1</button>
+        <button id="btnReset" class="btn" data-en="Reset" data-zh="重置">Reset</button>
+        <button id="btnExport" class="btn" data-en="Export UV .OBJ" data-zh="导出带 UV .OBJ">Export UV .OBJ</button>
+      </div>
+
+      <div class="ctrl-group">
+        <label class="field">
+          <span data-en="Solver" data-zh="求解器">Solver</span>
+          <select id="selMethod">
+            <option value="neural" data-en="Neural Multigrid" data-zh="神经多重网格">Neural Multigrid</option>
+            <option value="diag_newton" data-en="Diagonal Newton" data-zh="对角牛顿法">Diagonal Newton</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-en="Energy" data-zh="能量">Energy</span>
+          <select id="selEnergy">
+            <option value="sd">Symmetric Dirichlet</option>
+            <option value="arap">ARAP</option>
+            <option value="untangle" data-en="Untangle (Foldover)" data-zh="折叠解缠绕">Untangle (Foldover)</option>
+          </select>
+        </label>
+
+        <label class="chk-pill" title="Prevent non-adjacent boundary segments from crossing">
+          <input id="chkBijective" type="checkbox">
+          <span data-en="Global Bijectivity" data-zh="全局防自交">Global Bijectivity</span>
+        </label>
+      </div>
+
+      <div class="ctrl-group">
+        <div class="seg-group" role="group" aria-label="3D shading mode">
+          <button class="shade-btn active" data-shade="checker" data-en="Checkerboard" data-zh="棋盘格">Checkerboard</button>
+          <button class="shade-btn" data-shade="distortion" data-en="Distortion" data-zh="扭曲热图">Distortion</button>
+        </div>
+
+        <label class="range-wrap" title="Checkerboard UV tiling density">
+          <span data-en="Tile" data-zh="密度">Tile</span>
+          <input id="rngUvScale" type="range" min="0.5" max="4.0" step="0.1" value="1.5">
+        </label>
+
+        <label class="chk-pill">
+          <input id="chkWire" type="checkbox">
+          <span data-en="Wire" data-zh="线框">Wire</span>
+        </label>
+
+        <label class="chk-pill">
+          <input id="chkSeam" type="checkbox" checked>
+          <span data-en="Seam" data-zh="边界缝">Seam</span>
+        </label>
+      </div>
+    </footer>
+  </div>
+
+  <div id="statusToast" role="status" aria-live="polite"></div>
+
+  <div id="dropOverlay">
+    <div class="drop-box">
+      <h2 data-en="Drop .OBJ Mesh to Parameterize" data-zh="松开鼠标上传 .OBJ 网格">Drop .OBJ Mesh to Parameterize</h2>
+      <p data-en="Supports topological disk meshes & closed genus-0 surfaces (auto-cut along a seam)" data-zh="支持圆盘拓扑网格与封闭亏格 0 曲面（自动沿直径路径切开）">Supports topological disk meshes & closed genus-0 surfaces (auto-cut along a seam)</p>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
