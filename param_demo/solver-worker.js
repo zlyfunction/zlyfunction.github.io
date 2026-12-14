@@ -1,4 +1,5 @@
-// Web Worker running Neural Parameterization (single or synchronized Split Race vs. Diagonal Newton).
+// Dedicated Web Worker for Neural Parameterization (WebGPU-accelerated when available,
+// with automatic CPU fallback) OR concurrent CPU baseline (SLIM / L-BFGS / Diagonal Newton).
 import {
   parseOBJ,
   buildDiskMesh,
@@ -8,6 +9,7 @@ import {
   countBoundaryIntersections,
   exportParameterizedOBJ,
 } from './engine.js';
+import { WebGPUNeuralEngine } from './webgpu-gnn.js';
 
 const OBJ_PRESETS = {
   spot: 'Spot (5.9K)',
@@ -17,16 +19,21 @@ const OBJ_PRESETS = {
   bunny: 'Bunny (18.6K)',
 };
 
+let role = 'primary'; // 'primary' | 'opponent'
 let model = null;
+let gpuEngine = null;
+let backendName = 'CPU';
 let currentMesh = null;
 let session = null;
-let baseSession = null;
-let compareMode = false;
 let running = false;
-let loopTimer = null;
+let runEpoch = 0;
+let raceStartMs = 0;
+let lastFramePostMs = 0;
+let totalElapsedMs = 0;
 
 async function ensureModel() {
-  if (model) return model;
+  if (role === 'opponent') return;
+  if (model) return;
   const [mResp, wResp] = await Promise.all([
     fetch('./assets/manifest.json'),
     fetch('./assets/weights.bin'),
@@ -37,134 +44,121 @@ async function ensureModel() {
   const manifest = await mResp.json();
   const buffer = await wResp.arrayBuffer();
   model = new NeuralParamModel(manifest, buffer);
-  return model;
+  gpuEngine = await WebGPUNeuralEngine.create(manifest, buffer);
+  backendName = gpuEngine ? 'WebGPU' : 'CPU';
 }
 
 function stopLoop() {
   running = false;
-  if (loopTimer !== null) {
-    clearTimeout(loopTimer);
-    loopTimer = null;
-  }
+  runEpoch++;
 }
 
-function buildSessions(mesh, opts) {
-  compareMode = !!opts.compareMode;
-  if (compareMode) {
-    const neuralOpts = { ...opts, method: 'neural' };
-    session = new ParameterizationSession(mesh, model, neuralOpts);
-    // Share exact same initial UInit (zero duplicate Tutte solve!)
-    const oppMethod = opts.opponentMethod || 'lbfgs';
-    const baseOpts = { ...opts, method: oppMethod, UInit: session.U };
-    baseSession = new ParameterizationSession(mesh, null, baseOpts);
-  } else {
-    session = new ParameterizationSession(mesh, model, opts);
-    baseSession = null;
+async function loadMeshBySource(msg) {
+  if (msg.preset) {
+    if (OBJ_PRESETS[msg.preset]) {
+      const resp = await fetch(`./assets/meshes/${msg.preset}.obj`);
+      if (!resp.ok) throw new Error(`Failed to fetch preset mesh ${msg.preset}.`);
+      const text = await resp.text();
+      const parsed = parseOBJ(text);
+      return buildDiskMesh(parsed.V, parsed.F, OBJ_PRESETS[msg.preset]);
+    }
+    return generateProceduralMesh(msg.preset);
   }
+  if (msg.objText) {
+    const parsed = parseOBJ(msg.objText);
+    return buildDiskMesh(parsed.V, parsed.F, msg.name || 'Uploaded Mesh');
+  }
+  return currentMesh;
 }
 
-function sendMeshInit(mesh, initMs) {
+function sendMeshInit(mesh, initMs, sendGeometry = true) {
   const U32 = new Float32Array(session.U);
-  const V32 = new Float32Array(mesh.V);
-  const F32 = new Int32Array(mesh.F);
-  const bndLoop = new Int32Array(mesh.boundaryLoop);
   const triE = new Float32Array(session.ev.triEnergy);
   const numCross = countBoundaryIntersections(session.U, mesh.boundaryEdges);
 
-  const initStats = {
-    iter: 0,
-    maxIters: session.maxIters,
-    energy: session.ev.energy,
-    pureEnergy: session.ev.energy,
-    eInit: session.eInit,
-    numFlipped: session.ev.numFlipped,
-    numCrossings: numCross,
-    minDet: session.ev.minDet,
-    safeguardTriggers: 0,
-    dtMs: 0,
-  };
-
   const payload = {
     type: 'mesh_ready',
-    compareMode,
+    role,
+    backend: session.method === 'neural' ? backendName : 'CPU',
     name: mesh.name,
     numVertices: mesh.numVertices,
     numFaces: mesh.numFaces,
     numLevels: mesh.coarseLevels.length,
     wasCut: mesh.wasCut,
     initMs,
-    V: V32,
-    F: F32,
-    U: U32,
-    boundaryLoop: bndLoop,
-    triEnergy: triE,
-    stats: initStats,
-  };
-  const transfers = [V32.buffer, F32.buffer, U32.buffer, bndLoop.buffer, triE.buffer];
-
-  if (compareMode && baseSession) {
-    const baseU32 = new Float32Array(baseSession.U);
-    const baseTriE = new Float32Array(baseSession.ev.triEnergy);
-    payload.baseU = baseU32;
-    payload.baseTriEnergy = baseTriE;
-    payload.baseStats = { ...initStats };
-    transfers.push(baseU32.buffer, baseTriE.buffer);
-  }
-
-  self.postMessage(payload, transfers);
-}
-
-function sendStepUpdate(stats, baseStats) {
-  const U32 = new Float32Array(session.U);
-  const triE = new Float32Array(session.ev.triEnergy);
-  const payload = {
-    type: 'step',
-    compareMode,
     U: U32,
     triEnergy: triE,
     stats: {
-      ...stats,
+      iter: 0,
       maxIters: session.maxIters,
+      energy: session.ev.energy,
+      pureEnergy: session.ev.energy,
       eInit: session.eInit,
+      numFlipped: session.ev.numFlipped,
+      numCrossings: numCross,
+      minDet: session.ev.minDet,
+      safeguardTriggers: 0,
+      dtMs: 0,
+      elapsedMs: 0,
     },
   };
   const transfers = [U32.buffer, triE.buffer];
-
-  if (compareMode && baseSession && baseStats) {
-    const baseU32 = new Float32Array(baseSession.U);
-    const baseTriE = new Float32Array(baseSession.ev.triEnergy);
-    payload.baseU = baseU32;
-    payload.baseTriEnergy = baseTriE;
-    payload.baseStats = {
-      ...baseStats,
-      maxIters: baseSession.maxIters,
-      eInit: baseSession.eInit,
-    };
-    transfers.push(baseU32.buffer, baseTriE.buffer);
+  if (sendGeometry) {
+    const V32 = new Float32Array(mesh.V);
+    const F32 = new Int32Array(mesh.F);
+    const bndLoop = new Int32Array(mesh.boundaryLoop);
+    payload.V = V32;
+    payload.F = F32;
+    payload.boundaryLoop = bndLoop;
+    transfers.push(V32.buffer, F32.buffer, bndLoop.buffer);
   }
   self.postMessage(payload, transfers);
 }
 
-function runTick() {
-  if (!running || !session) return;
-  if (session.iter >= session.maxIters) {
-    running = false;
-    self.postMessage({ type: 'done', iter: session.iter });
-    return;
-  }
-  try {
-    const stats = session.step();
-    const baseStats = compareMode && baseSession ? baseSession.step() : null;
-    sendStepUpdate(stats, baseStats);
-    if (session.iter >= session.maxIters) {
+async function runLoop(epoch) {
+  lastFramePostMs = performance.now();
+  while (running && epoch === runEpoch && session && session.iter < session.maxIters) {
+    try {
+      const useGPU = session.method === 'neural' ? gpuEngine : null;
+      const stats = await session.stepAsync(useGPU);
+      if (!running || epoch !== runEpoch) break;
+
+      totalElapsedMs += stats.dtMs;
+      const now = performance.now();
+      const isLast = session.iter >= session.maxIters;
+      const shouldSendMesh = isLast || (now - lastFramePostMs >= 33) || session.iter <= 2;
+
+      const fullStats = {
+        ...stats,
+        elapsedMs: totalElapsedMs,
+        wallMs: Math.max(0, now - raceStartMs),
+        maxIters: session.maxIters,
+        eInit: session.eInit,
+      };
+
+      if (shouldSendMesh) {
+        lastFramePostMs = now;
+        const U32 = new Float32Array(session.U);
+        const triE = new Float32Array(session.ev.triEnergy);
+        self.postMessage(
+          { type: 'step', role, U: U32, triEnergy: triE, stats: fullStats },
+          [U32.buffer, triE.buffer]
+        );
+      } else {
+        self.postMessage({ type: 'metric', role, stats: fullStats });
+      }
+
+      // Yield briefly to event queue so pause/reset/upload messages are processed instantly
+      await new Promise((r) => setTimeout(r, 0));
+    } catch (err) {
       running = false;
-      self.postMessage({ type: 'done', iter: session.iter });
+      self.postMessage({ type: 'error', role, message: err.message || String(err) });
       return;
     }
-    loopTimer = setTimeout(runTick, 0);
-  } catch (err) {
+  }
+  if (epoch === runEpoch && session && session.iter >= session.maxIters) {
     running = false;
-    self.postMessage({ type: 'error', message: err.message || String(err) });
+    self.postMessage({ type: 'done', role, iter: session.iter });
   }
 }
 
@@ -172,46 +166,27 @@ self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
     if (msg.type === 'init') {
+      role = msg.role || 'primary';
       await ensureModel();
-      self.postMessage({ type: 'ready' });
+      self.postMessage({ type: 'ready', role, backend: backendName });
       return;
     }
 
-    if (msg.type === 'load_preset') {
+    if (msg.type === 'load') {
       stopLoop();
       await ensureModel();
       const t0 = performance.now();
-      let mesh;
-      if (OBJ_PRESETS[msg.preset]) {
-        const resp = await fetch(`./assets/meshes/${msg.preset}.obj`);
-        if (!resp.ok) throw new Error(`Failed to fetch preset mesh ${msg.preset}.`);
-        const text = await resp.text();
-        const parsed = parseOBJ(text);
-        mesh = buildDiskMesh(parsed.V, parsed.F, OBJ_PRESETS[msg.preset]);
-      } else {
-        mesh = generateProceduralMesh(msg.preset);
+      currentMesh = await loadMeshBySource(msg);
+      if (gpuEngine && (msg.options?.method || 'neural') === 'neural') {
+        gpuEngine.prepareMesh(currentMesh);
       }
-      currentMesh = mesh;
-      buildSessions(currentMesh, msg.options || {});
-      sendMeshInit(currentMesh, performance.now() - t0);
+      session = new ParameterizationSession(currentMesh, model, msg.options || {});
+      totalElapsedMs = 0;
+      sendMeshInit(currentMesh, performance.now() - t0, msg.sendGeometry !== false);
       if (msg.autoStart) {
         running = true;
-        loopTimer = setTimeout(runTick, 0);
-      }
-      return;
-    }
-
-    if (msg.type === 'load_obj') {
-      stopLoop();
-      await ensureModel();
-      const t0 = performance.now();
-      const parsed = parseOBJ(msg.text);
-      currentMesh = buildDiskMesh(parsed.V, parsed.F, msg.name || 'Uploaded Mesh');
-      buildSessions(currentMesh, msg.options || {});
-      sendMeshInit(currentMesh, performance.now() - t0);
-      if (msg.autoStart) {
-        running = true;
-        loopTimer = setTimeout(runTick, 0);
+        raceStartMs = performance.now();
+        runLoop(runEpoch);
       }
       return;
     }
@@ -221,11 +196,16 @@ self.onmessage = async (ev) => {
       if (!currentMesh) return;
       await ensureModel();
       const t0 = performance.now();
-      buildSessions(currentMesh, msg.options || {});
-      sendMeshInit(currentMesh, performance.now() - t0);
+      if (gpuEngine && (msg.options?.method || 'neural') === 'neural') {
+        gpuEngine.prepareMesh(currentMesh);
+      }
+      session = new ParameterizationSession(currentMesh, model, msg.options || {});
+      totalElapsedMs = 0;
+      sendMeshInit(currentMesh, performance.now() - t0, false);
       if (msg.autoStart) {
         running = true;
-        loopTimer = setTimeout(runTick, 0);
+        raceStartMs = performance.now();
+        runLoop(runEpoch);
       }
       return;
     }
@@ -234,31 +214,43 @@ self.onmessage = async (ev) => {
       if (!session) return;
       if (session.iter >= session.maxIters) {
         session.maxIters = session.iter + 100;
-        if (baseSession) baseSession.maxIters = session.maxIters;
       }
       if (!running) {
         running = true;
-        loopTimer = setTimeout(runTick, 0);
+        if (session.iter === 0) {
+          totalElapsedMs = 0;
+          raceStartMs = performance.now();
+        }
+        runLoop(runEpoch);
       }
       return;
     }
 
     if (msg.type === 'pause') {
       stopLoop();
-      self.postMessage({ type: 'paused' });
+      self.postMessage({ type: 'paused', role });
       return;
     }
 
     if (msg.type === 'step_once') {
       stopLoop();
       if (!session) return;
-      if (session.iter >= session.maxIters) {
-        session.maxIters = session.iter + 50;
-        if (baseSession) baseSession.maxIters = session.maxIters;
-      }
-      const stats = session.step();
-      const baseStats = compareMode && baseSession ? baseSession.step() : null;
-      sendStepUpdate(stats, baseStats);
+      if (session.iter >= session.maxIters) session.maxIters = session.iter + 50;
+      const useGPU = session.method === 'neural' ? gpuEngine : null;
+      const stats = await session.stepAsync(useGPU);
+      totalElapsedMs += stats.dtMs;
+      const U32 = new Float32Array(session.U);
+      const triE = new Float32Array(session.ev.triEnergy);
+      self.postMessage(
+        {
+          type: 'step',
+          role,
+          U: U32,
+          triEnergy: triE,
+          stats: { ...stats, elapsedMs: totalElapsedMs, maxIters: session.maxIters, eInit: session.eInit },
+        },
+        [U32.buffer, triE.buffer]
+      );
       return;
     }
 
@@ -274,6 +266,6 @@ self.onmessage = async (ev) => {
     }
   } catch (err) {
     stopLoop();
-    self.postMessage({ type: 'error', message: err.message || String(err) });
+    self.postMessage({ type: 'error', role, message: err.message || String(err) });
   }
 };

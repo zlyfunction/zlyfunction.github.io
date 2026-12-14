@@ -779,6 +779,45 @@ export function generateProceduralMesh(family, seed = 42) {
     }
     return buildDiskMesh(pts, triangulateGrid(nLen, nWid), 'Twisted Ribbon (1.1K)');
   }
+  if (family === 'dome_50k') {
+    const nx = 160, ny = 160;
+    const pts = new Float64Array(nx * ny * 3);
+    for (let j = 0; j < ny; j++) {
+      const y = -1 + (2 * j) / (ny - 1);
+      for (let i = 0; i < nx; i++) {
+        const x = -1 + (2 * i) / (nx - 1);
+        const r2 = x * x + y * y;
+        const z = 2.35 * Math.exp(-1.9 * r2);
+        const idx = 3 * (j * nx + i);
+        pts[idx] = x; pts[idx + 1] = y; pts[idx + 2] = z;
+      }
+    }
+    return buildDiskMesh(pts, triangulateGrid(nx, ny), '50K Deep Dome (50.6K)');
+  }
+  if (family === 'peaks_50k') {
+    const nx = 160, ny = 160;
+    const centers = [
+      [-0.42, -0.36, 2.05, 11.5],
+      [0.42, 0.36, 2.15, 12.0],
+      [-0.36, 0.42, -1.85, 10.5],
+      [0.38, -0.38, 1.75, 12.5],
+    ];
+    const pts = new Float64Array(nx * ny * 3);
+    for (let j = 0; j < ny; j++) {
+      const y = -1 + (2 * j) / (ny - 1);
+      for (let i = 0; i < nx; i++) {
+        const x = -1 + (2 * i) / (nx - 1);
+        let z = 0;
+        for (const [cx, cy, amp, s] of centers) {
+          const dx = x - cx, dy = y - cy;
+          z += amp * Math.exp(-s * (dx * dx + dy * dy));
+        }
+        const idx = 3 * (j * nx + i);
+        pts[idx] = x; pts[idx + 1] = y; pts[idx + 2] = z;
+      }
+    }
+    return buildDiskMesh(pts, triangulateGrid(nx, ny), '50K Peaks (50.6K)');
+  }
   if (family === 'flip_patch') {
     const nx = 24, ny = 24;
     const pts = new Float64Array(nx * ny * 3);
@@ -1926,6 +1965,129 @@ export class NeuralParamModel {
     return { stiff, cond };
   }
 
+  prepareGPUInputs(mesh, ev, state, pinBoundary = false) {
+    const N = mesh.numVertices;
+    const g = ev.grad;
+    const H = ev.diagHess;
+    const { Hsqrt, Hinv } = spd2x2SqrtAndInvSqrt(H, N);
+    const pinMask = pinBoundary ? mesh.isBoundary : null;
+    const { tildeP, Swhite, gUnit } = this._whitenedNewtonAndUnitGrad(g, Hinv, N, pinMask);
+    const { stiff, cond } = this._stiffnessCondFeatures(H, N);
+
+    const inDim = 2 * (this.kHis + 1) + 2 * this.kHis + 6;
+    const feat = new Float32Array(N * inDim);
+    const invSw = 1.0 / Swhite;
+    const invSeff = 1.0 / Math.max(state.sEff, 1e-12);
+    const writeAsinh2 = (vx, vy, invScale, dst, idx) => {
+      const mag = Math.sqrt(vx * vx + vy * vy + 1e-24);
+      const sc = Math.asinh(mag * invScale) / mag;
+      dst[idx] = vx * sc;
+      dst[idx + 1] = vy * sc;
+    };
+
+    for (let i = 0; i < N; i++) {
+      const off = i * inDim;
+      writeAsinh2(tildeP[2 * i], tildeP[2 * i + 1], invSw, feat, off);
+      for (let k = 0; k < this.kHis; k++) {
+        const vh = state.vecHist[k];
+        writeAsinh2(vh[2 * i], vh[2 * i + 1], invSw, feat, off + 2 * (k + 1));
+      }
+      const duBase = 2 * (this.kHis + 1);
+      const hs00 = Hsqrt[4 * i], hs01 = Hsqrt[4 * i + 1], hs10 = Hsqrt[4 * i + 2], hs11 = Hsqrt[4 * i + 3];
+      for (let k = 0; k < this.kHis; k++) {
+        const dh = state.duHist[k];
+        const dx = dh[2 * i], dy = dh[2 * i + 1];
+        writeAsinh2(hs00 * dx + hs01 * dy, hs10 * dx + hs11 * dy, invSeff, feat, off + duBase + 2 * k);
+      }
+      const tail = duBase + 2 * this.kHis;
+      feat[off + tail] = gUnit[2 * i];
+      feat[off + tail + 1] = gUnit[2 * i + 1];
+      feat[off + tail + 2] = stiff[i];
+      feat[off + tail + 3] = cond[i];
+      feat[off + tail + 4] = mesh.isBoundary[i] ? 1.0 : 0.0;
+      feat[off + tail + 5] = state.lastTruncRatio;
+    }
+
+    const levels = mesh.coarseLevels;
+    const coarseData = [];
+    if (levels.length > 0) {
+      let gCur = new Float64Array(2 * N);
+      for (let i = 0; i < N; i++) {
+        if (pinBoundary && mesh.isBoundary[i]) continue;
+        gCur[2 * i] = g[2 * i]; gCur[2 * i + 1] = g[2 * i + 1];
+      }
+      const hc = ev.cornerHess;
+      const extraH = ev.extraDiagHess;
+      for (let li = 0; li < levels.length; li++) {
+        const lvl = levels[li];
+        const Nc = lvl.numCoarse;
+        const gC = new Float64Array(2 * Nc);
+        const cid = lvl.clusterId;
+        for (let i = 0; i < cid.length; i++) {
+          const c = cid[i];
+          gC[2 * c] += gCur[2 * i]; gC[2 * c + 1] += gCur[2 * i + 1];
+        }
+        gCur = gC;
+
+        const HC = new Float64Array(4 * Nc);
+        const gDst = lvl.galDstCluster;
+        const gSrc = lvl.galSrcFlat;
+        for (let e = 0; e < gDst.length; e++) {
+          const c = gDst[e] * 4, s = gSrc[e] * 4;
+          HC[c] += hc[s]; HC[c + 1] += hc[s + 1]; HC[c + 2] += hc[s + 2]; HC[c + 3] += hc[s + 3];
+        }
+        if (extraH) {
+          const f2c = lvl.fineToCluster;
+          for (let i = 0; i < N; i++) {
+            const c = f2c[i] * 4, s = i * 4;
+            HC[c] += extraH[s]; HC[c + 1] += extraH[s + 1]; HC[c + 2] += extraH[s + 2]; HC[c + 3] += extraH[s + 3];
+          }
+        }
+        if (Nc <= 1) {
+          coarseData.push({
+            active: false,
+            feat: new Float32Array(Nc * 6),
+            tpC: new Float32Array(Nc * 2),
+            Sc: 1.0,
+            HCinv: new Float32Array(Nc * 4),
+          });
+        } else {
+          const { Hinv: HCinv } = spd2x2SqrtAndInvSqrt(HC, Nc, 1e-6, 1e-5);
+          const pinC = pinBoundary ? lvl.hasBoundary : null;
+          const { tildeP: tpC, Swhite: Sc, gUnit: gUnitC } = this._whitenedNewtonAndUnitGrad(gC, HCinv, Nc, pinC);
+          const { stiff: stC, cond: cdC } = this._stiffnessCondFeatures(HC, Nc);
+          const featL = new Float32Array(Nc * 6);
+          const invSc = 1.0 / Sc;
+          for (let c = 0; c < Nc; c++) {
+            writeAsinh2(tpC[2 * c], tpC[2 * c + 1], invSc, featL, 6 * c);
+            featL[6 * c + 2] = gUnitC[2 * c];
+            featL[6 * c + 3] = gUnitC[2 * c + 1];
+            featL[6 * c + 4] = stC[c];
+            featL[6 * c + 5] = cdC[c];
+          }
+          coarseData.push({
+            active: true,
+            feat: featL,
+            tpC: Float32Array.from(tpC),
+            Sc,
+            HCinv: Float32Array.from(HCinv),
+          });
+        }
+      }
+    }
+
+    return {
+      feat,
+      tp0: Float32Array.from(tildeP),
+      H0sqrt: Float32Array.from(Hsqrt),
+      H0inv: Float32Array.from(Hinv),
+      Swhite,
+      pinBoundary,
+      coarseData,
+      tildeP64: tildeP,
+    };
+  }
+
   stepProposal(mesh, ev, state, pinBoundary = false) {
     const T = this.tensors;
     const N = mesh.numVertices;
@@ -2746,6 +2908,141 @@ export class ParameterizationSession {
       t *= 0.5;
     }
     this.iter++;
+  }
+
+  async stepAsync(gpuEngine = null) {
+    const t0 = performance.now();
+    const N = this.mesh.numVertices;
+    const epsCur = untangleEpsAt(this.iter, this.maxIters);
+
+    if (this.method === 'lbfgs') {
+      this._stepLBFGS(epsCur);
+    } else if (this.method === 'slim') {
+      this._stepSLIM(epsCur);
+    } else {
+      let dUProp, sCur = 1.0, sEffCur = 1.0, vecCur = null;
+      if (this.method === 'neural' && this.model) {
+        if (gpuEngine && gpuEngine.meshGPU) {
+          const inp = this.model.prepareGPUInputs(this.mesh, this.ev, this.state, this.pinBoundary);
+          const res = await gpuEngine.forwardVCycle(inp);
+          dUProp = res.dU;
+          sCur = res.sCur;
+          sEffCur = sCur * inp.Swhite;
+          vecCur = inp.tildeP64;
+        } else {
+          const prop = this.model.stepProposal(this.mesh, this.ev, this.state, this.pinBoundary);
+          dUProp = prop.dU; sCur = prop.sCur; sEffCur = prop.sEffCur; vecCur = prop.vecCur;
+        }
+      } else {
+        dUProp = new Float64Array(this.ev.localStep);
+        if (!this.pinBoundary) {
+          let sx = 0, sy = 0;
+          for (let i = 0; i < N; i++) { sx += dUProp[2 * i]; sy += dUProp[2 * i + 1]; }
+          sx /= N; sy /= N;
+          for (let i = 0; i < N; i++) { dUProp[2 * i] -= sx; dUProp[2 * i + 1] -= sy; }
+        }
+      }
+
+      let dUAct = this._truncate(this.U, dUProp);
+      let Ucand = new Float64Array(2 * N);
+      for (let i = 0; i < 2 * N; i++) Ucand[i] = this.U[i] + dUAct[i];
+
+      let allFinite = true;
+      for (let i = 0; i < 2 * N; i++) { if (!Number.isFinite(Ucand[i])) { allFinite = false; break; } }
+      let evCand = allFinite ? this._eval(Ucand, epsCur, true) : null;
+      const eCur = this.ev.energy;
+      let eCand = evCand ? evCand.energy : Infinity;
+      const tolMult = this.energyType === 'untangle' ? 1.5 : 1.05;
+
+      if (!Number.isFinite(eCand) || (eCand > tolMult * eCur && eCand > tolMult * this.eBest)) {
+        this.safeguardTriggers++;
+        let accepted = false;
+        for (let j = 1; j <= 4; j++) {
+          const sc = Math.pow(0.5, j);
+          const scaled = new Float64Array(2 * N);
+          for (let i = 0; i < 2 * N; i++) scaled[i] = sc * dUAct[i];
+          const dUTry = this._truncate(this.U, scaled);
+          const UTry = new Float64Array(2 * N);
+          let ok = true;
+          for (let i = 0; i < 2 * N; i++) {
+            UTry[i] = this.U[i] + dUTry[i];
+            if (!Number.isFinite(UTry[i])) ok = false;
+          }
+          if (!ok) continue;
+          const evTry = this._eval(UTry, epsCur, true);
+          if (Number.isFinite(evTry.energy) && evTry.energy <= 1.02 * eCur) {
+            dUAct = dUTry; Ucand = UTry; evCand = evTry; eCand = evTry.energy;
+            accepted = true;
+            break;
+          }
+        }
+        if (!accepted && this.ev.localStep) {
+          const fbScale = this.energyType === 'untangle' ? 0.3 : 0.5;
+          const fb = new Float64Array(2 * N);
+          for (let i = 0; i < 2 * N; i++) fb[i] = fbScale * this.ev.localStep[i];
+          if (!this.pinBoundary) {
+            let sx = 0, sy = 0;
+            for (let i = 0; i < N; i++) { sx += fb[2 * i]; sy += fb[2 * i + 1]; }
+            sx /= N; sy /= N;
+            for (let i = 0; i < N; i++) { fb[2 * i] -= sx; fb[2 * i + 1] -= sy; }
+          }
+          const dUFb = this._truncate(this.U, fb);
+          const UFb = new Float64Array(2 * N);
+          let ok = true;
+          for (let i = 0; i < 2 * N; i++) {
+            UFb[i] = this.U[i] + dUFb[i];
+            if (!Number.isFinite(UFb[i])) ok = false;
+          }
+          if (ok) {
+            const evFb = this._eval(UFb, epsCur, true);
+            if (Number.isFinite(evFb.energy) && evFb.energy < eCand) {
+              dUAct = dUFb; Ucand = UFb; evCand = evFb; eCand = evFb.energy;
+            }
+          }
+        }
+      }
+
+      if (evCand && Number.isFinite(eCand)) {
+        this.U = Ucand;
+        if (this.state && vecCur) {
+          const rmsProp = rms2d(dUProp);
+          const rmsAct = rms2d(dUAct);
+          const ratio = rmsProp > 1e-12 ? Math.max(0.1, Math.min(1.0, rmsAct / rmsProp)) : 1.0;
+          this.state.s = Math.max(0.04, Math.min(20.0, sCur * ratio));
+          this.state.sEff = Math.max(1e-12, sEffCur * ratio);
+          this.state.lastTruncRatio = ratio;
+          if (this.state.vecHist.length > 0) {
+            this.state.vecHist.pop();
+            this.state.vecHist.unshift(vecCur);
+            this.state.duHist.pop();
+            this.state.duHist.unshift(dUAct);
+          }
+        }
+        this.iter++;
+        const epsNext = untangleEpsAt(this.iter, this.maxIters);
+        this.ev = (this.energyType === 'untangle' && epsNext !== epsCur)
+          ? this._eval(this.U, epsNext, true)
+          : evCand;
+        if (eCand < this.eBest) this.eBest = eCand;
+      }
+    }
+
+    const dtMs = performance.now() - t0;
+    const pureSD = this.energyType === 'sd' && this.useBoundaryRepulsion
+      ? evaluateMeshEnergy(this.U, this.mesh, 'sd', false).energy
+      : this.ev.energy;
+    const numCross = countBoundaryIntersections(this.U, this.mesh.boundaryEdges);
+
+    return {
+      iter: this.iter,
+      energy: this.ev.energy,
+      pureEnergy: pureSD,
+      numFlipped: this.ev.numFlipped,
+      numCrossings: numCross,
+      minDet: this.ev.minDet,
+      safeguardTriggers: this.safeguardTriggers,
+      dtMs,
+    };
   }
 
   step() {

@@ -155,9 +155,14 @@
       font-size: 11px;
       color: var(--accent);
       background: var(--accent-soft);
-      padding: 2px 8px;
+      padding: 2px 9px;
       border-radius: 999px;
       white-space: nowrap;
+      font-weight: 500;
+    }
+    .title-tag.gpu {
+      color: var(--ok);
+      background: var(--ok-bg);
     }
 
     .header-actions {
@@ -337,20 +342,20 @@
       border-left: 1px solid var(--border-light);
     }
 
-    .view3d, .uv-canvas {
+    .view3d, .uv-view {
       position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
       display: block;
     }
-    .view3d canvas {
+    .view3d canvas, .uv-view canvas {
       width: 100% !important;
       height: 100% !important;
       display: block;
     }
-    .uv-canvas { cursor: grab; touch-action: none; }
-    .uv-canvas:active { cursor: grabbing; }
+    .uv-view { cursor: grab; touch-action: none; }
+    .uv-view:active { cursor: grabbing; }
 
     .pane-badge {
       position: absolute;
@@ -417,7 +422,7 @@
       z-index: 5;
     }
 
-    /* Colorbar legend inside right pane */
+    /* Colorbar legend inside right pane (bottom-right in Split Compare so top badge never collides) */
     .colorbar-card {
       position: absolute;
       top: 12px;
@@ -433,6 +438,11 @@
       pointer-events: none;
       width: 162px;
       z-index: 5;
+    }
+    .stage:has(.spark-card.centered) .colorbar-card {
+      top: auto;
+      bottom: 12px;
+      right: 14px;
     }
     .colorbar-title {
       font-weight: 600;
@@ -467,7 +477,7 @@
       -webkit-backdrop-filter: blur(12px);
       border: 1px solid var(--border-light);
       box-shadow: var(--shadow);
-      width: 286px;
+      width: 304px;
       pointer-events: none;
       z-index: 10;
       transition: left 0.2s ease, right 0.2s ease, transform 0.2s ease;
@@ -709,7 +719,7 @@
         </a>
         <div class="title-group">
           <h1 data-en="Neural Parameterization" data-zh="神经网络参数化">Neural Parameterization</h1>
-          <span class="title-tag" data-en="Live In-Browser · Matrix-Free Multigrid" data-zh="浏览器端实时求解 · 无矩阵多重网格">Live In-Browser · Matrix-Free Multigrid</span>
+          <span id="backendBadge" class="title-tag">Initializing...</span>
         </div>
       </div>
 
@@ -745,9 +755,9 @@
         <span class="toolbar-label" data-en="Meshes" data-zh="示例">Meshes</span>
         <button class="preset-chip active" data-preset="spot">Spot (5.9K)</button>
         <button class="preset-chip" data-preset="alligator" data-en="Alligator (6.0K)" data-zh="鳄鱼 (6.0K)">Alligator (6.0K)</button>
-        <button class="preset-chip" data-preset="elephant" data-en="Elephant (12.1K)" data-zh="大象 (12.1K)">Elephant (12.1K)</button>
-        <button class="preset-chip" data-preset="snail" data-en="Snail (1.7K)" data-zh="蜗牛 (1.7K)">Snail (1.7K)</button>
         <button class="preset-chip" data-preset="bunny">Bunny (18.6K)</button>
+        <button class="preset-chip" data-preset="dome_50k" data-en="50K Dome" data-zh="50K 穹顶">50K Dome</button>
+        <button class="preset-chip" data-preset="peaks_50k" data-en="50K Peaks" data-zh="50K 多峰">50K Peaks</button>
         <button class="preset-chip" data-preset="twisted_ribbon" data-en="Twisted Ribbon" data-zh="扭转丝带">Twisted Ribbon</button>
         <button class="preset-chip" data-preset="slit_saddle" data-en="Slit-Saddle (Bijective)" data-zh="切缝马鞍 (防自交)">Slit-Saddle (Bijective)</button>
         <button class="preset-chip" data-preset="flip_patch" data-en="Flip Patch (Untangle)" data-zh="折叠解缠绕">Flip Patch (Untangle)</button>
@@ -765,7 +775,7 @@
     <main class="stage">
       <section class="pane">
         <div id="view3dLeft" class="view3d"></div>
-        <canvas id="uvCanvasLeft" class="uv-canvas" style="display:none;"></canvas>
+        <div id="uvViewLeft" class="uv-view" style="display:none;"></div>
         <div class="pane-badge">
           <span id="leftPaneTitle" data-en="3D Surface" data-zh="3D 曲面">3D Surface</span>
           <span id="meshInfoBadge" class="sub">Loading...</span>
@@ -776,7 +786,7 @@
 
       <section class="pane">
         <div id="view3dRight" class="view3d" style="display:none;"></div>
-        <canvas id="uvCanvasRight" class="uv-canvas"></canvas>
+        <div id="uvViewRight" class="uv-view"></div>
         <div class="pane-badge">
           <span id="rightPaneTitle" data-en="2D UV Parameterization" data-zh="2D UV 参数化">2D UV Parameterization</span>
           <span id="rightMetricBadge" class="pane-metric" style="display:none;"></span>
@@ -794,10 +804,10 @@
 
       <div id="sparkCard" class="spark-card">
         <div class="spark-head">
-          <span class="spark-title" data-en="Energy Convergence (log)" data-zh="能量收敛曲线 (对数)">Energy Convergence (log)</span>
+          <span id="sparkTitle" class="spark-title" data-en="Energy Convergence (log)" data-zh="能量收敛曲线 (对数)">Energy Convergence (log)</span>
           <div id="sparkLegend" class="spark-legend"></div>
         </div>
-        <svg id="sparkSvg" viewBox="0 0 260 68" width="260" height="68"></svg>
+        <svg id="sparkSvg" viewBox="0 0 276 70" width="276" height="70"></svg>
         <div id="raceAdvantage" class="race-advantage"></div>
       </div>
     </main>
