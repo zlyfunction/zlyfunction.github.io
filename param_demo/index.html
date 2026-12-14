@@ -714,7 +714,7 @@
       </div>
 
       <div class="header-actions">
-        <button id="btnCompare" class="compare-btn" title="Race Neural Multigrid vs. Diagonal Newton side-by-side">
+        <button id="btnCompare" class="compare-btn" title="Race Neural Multigrid vs. L-BFGS / SLIM side-by-side">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="14" height="14">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
             <line x1="12" y1="4" x2="12" y2="20"/>
@@ -811,8 +811,17 @@
       </div>
 
       <div class="ctrl-group">
+        <label id="opponentWrap" class="field" style="display:none;">
+          <span data-en="vs." data-zh="对比">vs.</span>
+          <select id="selOpponent">
+            <option value="lbfgs">L-BFGS (m=10)</option>
+            <option value="slim" data-en="SLIM (Global SOTA)" data-zh="SLIM (全局 SOTA)">SLIM (Global SOTA)</option>
+            <option value="diag_newton" data-en="Diagonal Newton" data-zh="对角牛顿法">Diagonal Newton</option>
+          </select>
+        </label>
+
         <div id="compareViewWrap" class="field" style="display:none;">
-          <span data-en="Compare View" data-zh="对比视图">Compare View</span>
+          <span data-en="View" data-zh="视图">View</span>
           <div class="seg-group" role="group" aria-label="Split compare view type">
             <button class="cview-btn active" data-cview="uv" data-en="2D UV" data-zh="2D UV">2D UV</button>
             <button class="cview-btn" data-cview="3d" data-en="3D Surface" data-zh="3D 曲面">3D Surface</button>
@@ -823,6 +832,8 @@
           <span data-en="Solver" data-zh="求解器">Solver</span>
           <select id="selMethod">
             <option value="neural" data-en="Neural Multigrid" data-zh="神经多重网格">Neural Multigrid</option>
+            <option value="lbfgs">L-BFGS (m=10)</option>
+            <option value="slim" data-en="SLIM (Global SOTA)" data-zh="SLIM (全局 SOTA)">SLIM (Global SOTA)</option>
             <option value="diag_newton" data-en="Diagonal Newton" data-zh="对角牛顿法">Diagonal Newton</option>
           </select>
         </label>

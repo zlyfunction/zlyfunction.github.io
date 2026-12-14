@@ -2307,11 +2307,32 @@ function untangleEpsAt(it, maxIters, epsStart = 0.15, epsEnd = 1e-3) {
   return epsStart * Math.pow(epsEnd / epsStart, frac);
 }
 
+function globalMaxSafeTime(U, dU, F, gamma = 0.9, minAreaRatio = 1e-8) {
+  const tStar = triangleMaxSafeTime(U, dU, F, minAreaRatio);
+  let tMin = 1e6;
+  for (let i = 0; i < tStar.length; i++) {
+    if (tStar[i] < tMin) tMin = tStar[i];
+  }
+  if (tMin >= 1.0) {
+    const N = U.length / 2;
+    const Uend = new Float64Array(2 * N);
+    for (let i = 0; i < 2 * N; i++) Uend[i] = U[i] + dU[i];
+    return countFlippedTriangles(Uend, F, 0.0) === 0 ? 1.0 : gamma;
+  }
+  return Math.max(0.0, Math.min(1.0, gamma * tMin));
+}
+
+function dot2N(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return s;
+}
+
 export class ParameterizationSession {
   constructor(mesh, model, options = {}) {
     this.mesh = mesh;
     this.model = model;
-    this.method = options.method || 'neural'; // 'neural' | 'diag_newton'
+    this.method = options.method || 'neural'; // 'neural' | 'lbfgs' | 'slim' | 'diag_newton'
     this.energyType = options.energyType || 'sd'; // 'sd' | 'arap' | 'untangle'
     this.useBoundaryRepulsion = !!options.useBoundaryRepulsion;
     this.pinBoundary = options.energyType === 'untangle' ? true : !!options.pinBoundary;
@@ -2326,14 +2347,21 @@ export class ParameterizationSession {
       : (this.energyType === 'untangle' ? tangledFlipPatchInit(mesh) : tutteEmbedding(mesh));
 
     const eps0 = untangleEpsAt(0, this.maxIters);
-    this.ev = this._eval(this.U, eps0);
+    const needHess = this.method === 'neural' || this.method === 'diag_newton';
+    this.ev = this._eval(this.U, eps0, needHess);
     this.eBest = this.ev.energy;
     this.eInit = this.ev.energy;
-    this.state = this.model ? this.model.initState(mesh) : null;
+    this.state = (this.method === 'neural' && this.model) ? this.model.initState(mesh) : null;
+
+    // L-BFGS history buffers (m = 10)
+    this.lbfgsM = 10;
+    this.sHist = [];
+    this.yHist = [];
+    this.rhoHist = [];
   }
 
-  _eval(Ucur, uEps) {
-    let ev = evaluateMeshEnergy(Ucur, this.mesh, this.energyType, true, uEps);
+  _eval(Ucur, uEps, computeHess = true) {
+    let ev = evaluateMeshEnergy(Ucur, this.mesh, this.energyType, computeHess, uEps);
     if (this.useBoundaryRepulsion) {
       ev = combineWithBoundaryRepulsion(Ucur, this.mesh, ev, this.rC, this.kC);
     }
@@ -2366,107 +2394,466 @@ export class ParameterizationSession {
     return localInjectivityTruncate(Ucur, dU, this.mesh.F).dU;
   }
 
+  _stepLBFGS(epsCur) {
+    const N = this.mesh.numVertices;
+    const g = this.ev.grad;
+    const q = new Float64Array(g);
+    const kLen = this.sHist.length;
+    const alphas = new Float64Array(kLen);
+
+    for (let k = kLen - 1; k >= 0; k--) {
+      const a = this.rhoHist[k] * dot2N(this.sHist[k], q);
+      alphas[k] = a;
+      const yk = this.yHist[k];
+      for (let i = 0; i < 2 * N; i++) q[i] -= a * yk[i];
+    }
+
+    const r = new Float64Array(2 * N);
+    if (kLen > 0) {
+      const yLast = this.yHist[kLen - 1];
+      const sLast = this.sHist[kLen - 1];
+      const yy = dot2N(yLast, yLast);
+      const sy = dot2N(sLast, yLast);
+      const gammaH = sy / Math.max(yy, 1e-20);
+      for (let i = 0; i < 2 * N; i++) r[i] = gammaH * q[i];
+    } else {
+      const gNorm = Math.max(Math.sqrt(dot2N(g, g)), 1.0);
+      const invG = 1.0 / gNorm;
+      for (let i = 0; i < 2 * N; i++) r[i] = q[i] * invG;
+    }
+
+    for (let k = 0; k < kLen; k++) {
+      const b = this.rhoHist[k] * dot2N(this.yHist[k], r);
+      const diff = alphas[k] - b;
+      const sk = this.sHist[k];
+      for (let i = 0; i < 2 * N; i++) r[i] += diff * sk[i];
+    }
+
+    const dU = new Float64Array(2 * N);
+    for (let i = 0; i < 2 * N; i++) dU[i] = -r[i];
+    if (this.pinBoundary) {
+      for (let i = 0; i < N; i++) {
+        if (this.mesh.isBoundary[i]) { dU[2 * i] = 0; dU[2 * i + 1] = 0; }
+      }
+    }
+
+    let gDotD = dot2N(g, dU);
+    if (!Number.isFinite(gDotD) || gDotD >= 0) {
+      this.sHist.length = 0;
+      this.yHist.length = 0;
+      this.rhoHist.length = 0;
+      const gNorm = Math.max(Math.sqrt(dot2N(g, g)), 1.0);
+      for (let i = 0; i < 2 * N; i++) dU[i] = -g[i] / gNorm;
+      if (this.pinBoundary) {
+        for (let i = 0; i < N; i++) {
+          if (this.mesh.isBoundary[i]) { dU[2 * i] = 0; dU[2 * i + 1] = 0; }
+        }
+      }
+      gDotD = dot2N(g, dU);
+    }
+
+    let t = 1.0;
+    const preventFlips = this.energyType === 'sd' || this.energyType === 'arap';
+    if (preventFlips) {
+      t = Math.min(1.0, globalMaxSafeTime(this.U, dU, this.mesh.F, 0.9));
+      if (t === 0.0) t = 1e-4;
+    }
+
+    const e0 = this.ev.energy;
+    const Ucand = new Float64Array(2 * N);
+    let accepted = false;
+    for (let ls = 0; ls < 25; ls++) {
+      for (let i = 0; i < 2 * N; i++) Ucand[i] = this.U[i] + t * dU[i];
+      let valid = true;
+      if (preventFlips) valid = countFlippedTriangles(Ucand, this.mesh.F) === 0;
+      if (valid && this.useBoundaryRepulsion) {
+        valid = countBoundaryIntersections(Ucand, this.mesh.boundaryEdges) === 0;
+      }
+      if (valid) {
+        const evCand = this._eval(Ucand, epsCur, false);
+        const eCand = evCand.energy;
+        if (Number.isFinite(eCand) && eCand <= e0 + 1e-4 * t * gDotD) {
+          const sNew = new Float64Array(2 * N);
+          const yNew = new Float64Array(2 * N);
+          for (let i = 0; i < 2 * N; i++) {
+            sNew[i] = Ucand[i] - this.U[i];
+            yNew[i] = evCand.grad[i] - g[i];
+          }
+          const syNew = dot2N(sNew, yNew);
+          if (syNew > 1e-16) {
+            if (this.sHist.length >= this.lbfgsM) {
+              this.sHist.shift();
+              this.yHist.shift();
+              this.rhoHist.shift();
+            }
+            this.sHist.push(sNew);
+            this.yHist.push(yNew);
+            this.rhoHist.push(1.0 / syNew);
+          }
+          this.U = Ucand;
+          this.iter++;
+          const epsNext = untangleEpsAt(this.iter, this.maxIters);
+          this.ev = (this.energyType === 'untangle' && epsNext !== epsCur)
+            ? this._eval(this.U, epsNext, false)
+            : evCand;
+          if (eCand < this.eBest) this.eBest = eCand;
+          accepted = true;
+          break;
+        }
+      }
+      t *= 0.5;
+    }
+    if (!accepted) {
+      this.iter++;
+      const epsNext = untangleEpsAt(this.iter, this.maxIters);
+      if (this.energyType === 'untangle' && epsNext !== epsCur) {
+        this.ev = this._eval(this.U, epsNext, false);
+      }
+    }
+  }
+
+  _stepSLIM(epsCur) {
+    // Exact SLIM (Rabinovich et al. 2017) reweighted system solved via 2x2 Block-Jacobi PCG
+    // Note: on inverted untangle states SLIM is undefined; fallback cleanly to L-BFGS if untangle
+    if (this.energyType === 'untangle') {
+      return this._stepLBFGS(epsCur);
+    }
+
+    const { F, restArea, restGradW, numVertices: N, numFaces: M, isBoundary } = this.mesh;
+    const U = this.U;
+    const g = this.ev.grad;
+
+    // 1. Per-triangle SLIM reweighting tensor W_T^2 (for ARAP, W_T^2 = I_2 -> exact Local-Global ARAP!)
+    const W2 = new Float64Array(4 * M);
+    const diagK = new Float64Array(4 * N);
+    const isARAP = this.energyType === 'arap';
+
+    for (let t = 0; t < M; t++) {
+      const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
+      const wb = 6 * t;
+      const w0x = restGradW[wb], w0y = restGradW[wb + 1];
+      const w1x = restGradW[wb + 2], w1y = restGradW[wb + 3];
+      const w2x = restGradW[wb + 4], w2y = restGradW[wb + 5];
+      const area = restArea[t];
+
+      let k00 = 1.0, k01 = 0.0, k11 = 1.0;
+      if (!isARAP) {
+        const j00 = U[2 * i0] * w0x + U[2 * i1] * w1x + U[2 * i2] * w2x;
+        const j01 = U[2 * i0] * w0y + U[2 * i1] * w1y + U[2 * i2] * w2y;
+        const j10 = U[2 * i0 + 1] * w0x + U[2 * i1 + 1] * w1x + U[2 * i2 + 1] * w2x;
+        const j11 = U[2 * i0 + 1] * w0y + U[2 * i1 + 1] * w1y + U[2 * i2 + 1] * w2y;
+
+        const e = j00 + j11, f = j10 - j01;
+        const ef2 = e * e + f * f;
+        let cr = 1.0, sr = 0.0;
+        if (ef2 > 1e-24) {
+          const h = Math.sqrt(ef2 + 1e-30);
+          cr = e / h; sr = f / h;
+        }
+        const s00 = cr * j00 + sr * j10;
+        const s01 = 0.5 * ((cr * j01 + sr * j11) + (-sr * j00 + cr * j10));
+        const s11 = -sr * j01 + cr * j11;
+        const halfTr = 0.5 * (s00 + s11);
+        const al = 0.5 * (s00 - s11);
+        const tauSq = al * al + s01 * s01;
+        const tau = Math.sqrt(tauSq + 1e-30);
+        const s1 = Math.max(halfTr + tau, 1e-6);
+        const s2 = Math.max(halfTr - tau, 1e-6);
+        let cv = 1.0, sv = 0.0;
+        if (tauSq > 1e-24) {
+          const tv = 0.5 * Math.atan2(s01, al);
+          cv = Math.cos(tv); sv = Math.sin(tv);
+        }
+        const cu = cr * cv - sr * sv;
+        const su = sr * cv + cr * sv;
+        const w1sq = 1.0 + 1.0 / s1 + 1.0 / (s1 * s1) + 1.0 / (s1 * s1 * s1);
+        const w2sq = 1.0 + 1.0 / s2 + 1.0 / (s2 * s2) + 1.0 / (s2 * s2 * s2);
+        k00 = w1sq * cu * cu + w2sq * su * su;
+        k01 = (w1sq - w2sq) * cu * su;
+        k11 = w1sq * su * su + w2sq * cu * cu;
+      }
+
+      const tb = 4 * t;
+      W2[tb] = area * k00;
+      W2[tb + 1] = area * k01;
+      W2[tb + 2] = area * k01;
+      W2[tb + 3] = area * k11;
+
+      const c0 = w0x * w0x + w0y * w0y;
+      const c1 = w1x * w1x + w1y * w1y;
+      const c2 = w2x * w2x + w2y * w2y;
+      const w00 = W2[tb], w01 = W2[tb + 1], w11 = W2[tb + 3];
+      diagK[4 * i0] += c0 * w00; diagK[4 * i0 + 1] += c0 * w01; diagK[4 * i0 + 3] += c0 * w11;
+      diagK[4 * i1] += c1 * w00; diagK[4 * i1 + 1] += c1 * w01; diagK[4 * i1 + 3] += c1 * w11;
+      diagK[4 * i2] += c2 * w00; diagK[4 * i2 + 1] += c2 * w01; diagK[4 * i2 + 3] += c2 * w11;
+    }
+
+    // Add tiny Tikhonov damping and invert 2x2 diagonal blocks for Block-Jacobi PCG
+    const invDiag = new Float64Array(4 * N);
+    const pinV0 = !this.pinBoundary; // pin vertex 0 for free-boundary translation nullspace
+    for (let i = 0; i < N; i++) {
+      if ((pinV0 && i === 0) || (this.pinBoundary && isBoundary[i])) continue;
+      const a00 = diagK[4 * i] + 1e-10;
+      const a01 = diagK[4 * i + 1];
+      const a11 = diagK[4 * i + 3] + 1e-10;
+      const det = Math.max(a00 * a11 - a01 * a01, 1e-24);
+      const id = 1.0 / det;
+      invDiag[4 * i] = a11 * id;
+      invDiag[4 * i + 1] = -a01 * id;
+      invDiag[4 * i + 2] = -a01 * id;
+      invDiag[4 * i + 3] = a00 * id;
+    }
+
+    // 2. Matrix-free 2x2 Block-Jacobi PCG for K dU = -g
+    const rhs = new Float64Array(2 * N);
+    for (let i = 0; i < N; i++) {
+      if ((pinV0 && i === 0) || (this.pinBoundary && isBoundary[i])) continue;
+      rhs[2 * i] = -g[2 * i];
+      rhs[2 * i + 1] = -g[2 * i + 1];
+    }
+
+    const dU = new Float64Array(2 * N);
+    const r = new Float64Array(rhs);
+    const z = new Float64Array(2 * N);
+    const p = new Float64Array(2 * N);
+    const Kp = new Float64Array(2 * N);
+
+    const applyPrecond = (src, dst) => {
+      for (let i = 0; i < N; i++) {
+        const s0 = src[2 * i], s1 = src[2 * i + 1];
+        dst[2 * i] = invDiag[4 * i] * s0 + invDiag[4 * i + 1] * s1;
+        dst[2 * i + 1] = invDiag[4 * i + 2] * s0 + invDiag[4 * i + 3] * s1;
+      }
+    };
+
+    const applyK = (vec, out) => {
+      out.fill(0);
+      for (let t = 0; t < M; t++) {
+        const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
+        const wb = 6 * t;
+        const w0x = restGradW[wb], w0y = restGradW[wb + 1];
+        const w1x = restGradW[wb + 2], w1y = restGradW[wb + 3];
+        const w2x = restGradW[wb + 4], w2y = restGradW[wb + 5];
+
+        const p0x = vec[2 * i0], p0y = vec[2 * i0 + 1];
+        const p1x = vec[2 * i1], p1y = vec[2 * i1 + 1];
+        const p2x = vec[2 * i2], p2y = vec[2 * i2 + 1];
+
+        // J(p) = sum p_k w_k^T
+        const j00 = p0x * w0x + p1x * w1x + p2x * w2x;
+        const j01 = p0x * w0y + p1x * w1y + p2x * w2y;
+        const j10 = p0y * w0x + p1y * w1x + p2y * w2x;
+        const j11 = p0y * w0y + p1y * w1y + p2y * w2y;
+
+        // Q = (area * W^2) @ J(p)
+        const tb = 4 * t;
+        const a00 = W2[tb], a01 = W2[tb + 1], a11 = W2[tb + 3];
+        const q00 = a00 * j00 + a01 * j10;
+        const q01 = a00 * j01 + a01 * j11;
+        const q10 = a01 * j00 + a11 * j10;
+        const q11 = a01 * j01 + a11 * j11;
+
+        out[2 * i0] += q00 * w0x + q01 * w0y;
+        out[2 * i0 + 1] += q10 * w0x + q11 * w0y;
+        out[2 * i1] += q00 * w1x + q01 * w1y;
+        out[2 * i1 + 1] += q10 * w1x + q11 * w1y;
+        out[2 * i2] += q00 * w2x + q01 * w2y;
+        out[2 * i2 + 1] += q10 * w2x + q11 * w2y;
+      }
+      for (let i = 0; i < N; i++) {
+        if ((pinV0 && i === 0) || (this.pinBoundary && isBoundary[i])) {
+          out[2 * i] = 0; out[2 * i + 1] = 0;
+        } else {
+          out[2 * i] += 1e-10 * vec[2 * i];
+          out[2 * i + 1] += 1e-10 * vec[2 * i + 1];
+        }
+      }
+    };
+
+    applyPrecond(r, z);
+    p.set(z);
+    let rz = dot2N(r, z);
+    const rhsNorm2 = dot2N(rhs, rhs);
+    const tol2 = 1e-10 * Math.max(rhsNorm2, 1e-30);
+    const pcgMax = Math.min(350, Math.max(120, Math.round(Math.sqrt(N) * 4)));
+
+    for (let it = 0; it < pcgMax; it++) {
+      applyK(p, Kp);
+      const pKp = dot2N(p, Kp);
+      if (pKp <= 1e-30 || !Number.isFinite(pKp)) break;
+      const alpha = rz / pKp;
+      let rNorm2 = 0;
+      for (let i = 0; i < 2 * N; i++) {
+        dU[i] += alpha * p[i];
+        r[i] -= alpha * Kp[i];
+        rNorm2 += r[i] * r[i];
+      }
+      if (rNorm2 <= tol2) break;
+      applyPrecond(r, z);
+      const rzNew = dot2N(r, z);
+      const beta = rzNew / Math.max(rz, 1e-30);
+      for (let i = 0; i < 2 * N; i++) p[i] = z[i] + beta * p[i];
+      rz = rzNew;
+    }
+
+    // Center free-boundary step
+    if (!this.pinBoundary) {
+      let sx = 0, sy = 0;
+      for (let i = 0; i < N; i++) { sx += dU[2 * i]; sy += dU[2 * i + 1]; }
+      sx /= N; sy /= N;
+      for (let i = 0; i < N; i++) { dU[2 * i] -= sx; dU[2 * i + 1] -= sy; }
+    }
+
+    let gDotD = dot2N(g, dU);
+    if (!Number.isFinite(gDotD) || gDotD >= 0) {
+      const gNorm = Math.max(Math.sqrt(dot2N(g, g)), 1.0);
+      for (let i = 0; i < 2 * N; i++) dU[i] = -g[i] / gNorm;
+      gDotD = dot2N(g, dU);
+    }
+
+    // 3. Exact flip-preventing CCD step cap + Armijo backtracking line search
+    let t = globalMaxSafeTime(U, dU, F, 0.9, 1e-10);
+    if (this.useBoundaryRepulsion && t > 0) {
+      const cap = new Float64Array(2 * N);
+      for (let i = 0; i < 2 * N; i++) cap[i] = t * dU[i];
+      const safe = globalBijectiveTruncate(U, cap, this.mesh, true, this.rC * 1.2).dU;
+      let maxDiff = 0;
+      for (let i = 0; i < 2 * N; i++) {
+        const df = Math.abs(safe[i] - cap[i]);
+        if (df > maxDiff) maxDiff = df;
+      }
+      if (maxDiff > 1e-12) {
+        const ratio = Math.sqrt(dot2N(safe, safe)) / (Math.sqrt(dot2N(dU, dU)) + 1e-30);
+        t = Math.min(t, Math.max(1e-6, ratio));
+      }
+    }
+
+    const e0 = this.ev.energy;
+    const Ucand = new Float64Array(2 * N);
+    for (let ls = 0; ls < 25; ls++) {
+      for (let i = 0; i < 2 * N; i++) Ucand[i] = U[i] + t * dU[i];
+      if (countFlippedTriangles(Ucand, F) === 0) {
+        if (!this.useBoundaryRepulsion || countBoundaryIntersections(Ucand, this.mesh.boundaryEdges) === 0) {
+          const evCand = this._eval(Ucand, epsCur, false);
+          if (Number.isFinite(evCand.energy) && evCand.energy <= e0 + 1e-4 * t * gDotD) {
+            this.U = Ucand;
+            this.ev = evCand;
+            if (evCand.energy < this.eBest) this.eBest = evCand.energy;
+            break;
+          }
+        }
+      }
+      t *= 0.5;
+    }
+    this.iter++;
+  }
+
   step() {
     const t0 = performance.now();
     const N = this.mesh.numVertices;
     const epsCur = untangleEpsAt(this.iter, this.maxIters);
 
-    let dUProp, sCur = 1.0, sEffCur = 1.0, vecCur = null;
-    if (this.method === 'neural' && this.model) {
-      const prop = this.model.stepProposal(this.mesh, this.ev, this.state, this.pinBoundary);
-      dUProp = prop.dU; sCur = prop.sCur; sEffCur = prop.sEffCur; vecCur = prop.vecCur;
+    if (this.method === 'lbfgs') {
+      this._stepLBFGS(epsCur);
+    } else if (this.method === 'slim') {
+      this._stepSLIM(epsCur);
     } else {
-      // DiagNewton + LIT baseline
-      dUProp = new Float64Array(this.ev.localStep);
-      if (!this.pinBoundary) {
-        let sx = 0, sy = 0;
-        for (let i = 0; i < N; i++) { sx += dUProp[2 * i]; sy += dUProp[2 * i + 1]; }
-        sx /= N; sy /= N;
-        for (let i = 0; i < N; i++) { dUProp[2 * i] -= sx; dUProp[2 * i + 1] -= sy; }
-      }
-    }
-
-    let dUAct = this._truncate(this.U, dUProp);
-    let Ucand = new Float64Array(2 * N);
-    for (let i = 0; i < 2 * N; i++) Ucand[i] = this.U[i] + dUAct[i];
-
-    let allFinite = true;
-    for (let i = 0; i < 2 * N; i++) { if (!Number.isFinite(Ucand[i])) { allFinite = false; break; } }
-    let evCand = allFinite ? this._eval(Ucand, epsCur) : null;
-    const eCur = this.ev.energy;
-    let eCand = evCand ? evCand.energy : Infinity;
-    const tolMult = this.energyType === 'untangle' ? 1.5 : 1.05;
-
-    if (!Number.isFinite(eCand) || (eCand > tolMult * eCur && eCand > tolMult * this.eBest)) {
-      this.safeguardTriggers++;
-      let accepted = false;
-      for (let j = 1; j <= 4; j++) {
-        const sc = Math.pow(0.5, j);
-        const scaled = new Float64Array(2 * N);
-        for (let i = 0; i < 2 * N; i++) scaled[i] = sc * dUAct[i];
-        const dUTry = this._truncate(this.U, scaled);
-        const UTry = new Float64Array(2 * N);
-        let ok = true;
-        for (let i = 0; i < 2 * N; i++) {
-          UTry[i] = this.U[i] + dUTry[i];
-          if (!Number.isFinite(UTry[i])) ok = false;
-        }
-        if (!ok) continue;
-        const evTry = this._eval(UTry, epsCur);
-        if (Number.isFinite(evTry.energy) && evTry.energy <= 1.02 * eCur) {
-          dUAct = dUTry; Ucand = UTry; evCand = evTry; eCand = evTry.energy;
-          accepted = true;
-          break;
-        }
-      }
-      if (!accepted && this.ev.localStep) {
-        const fbScale = this.energyType === 'untangle' ? 0.3 : 0.5;
-        const fb = new Float64Array(2 * N);
-        for (let i = 0; i < 2 * N; i++) fb[i] = fbScale * this.ev.localStep[i];
+      let dUProp, sCur = 1.0, sEffCur = 1.0, vecCur = null;
+      if (this.method === 'neural' && this.model) {
+        const prop = this.model.stepProposal(this.mesh, this.ev, this.state, this.pinBoundary);
+        dUProp = prop.dU; sCur = prop.sCur; sEffCur = prop.sEffCur; vecCur = prop.vecCur;
+      } else {
+        dUProp = new Float64Array(this.ev.localStep);
         if (!this.pinBoundary) {
           let sx = 0, sy = 0;
-          for (let i = 0; i < N; i++) { sx += fb[2 * i]; sy += fb[2 * i + 1]; }
+          for (let i = 0; i < N; i++) { sx += dUProp[2 * i]; sy += dUProp[2 * i + 1]; }
           sx /= N; sy /= N;
-          for (let i = 0; i < N; i++) { fb[2 * i] -= sx; fb[2 * i + 1] -= sy; }
+          for (let i = 0; i < N; i++) { dUProp[2 * i] -= sx; dUProp[2 * i + 1] -= sy; }
         }
-        const dUFb = this._truncate(this.U, fb);
-        const UFb = new Float64Array(2 * N);
-        let ok = true;
-        for (let i = 0; i < 2 * N; i++) {
-          UFb[i] = this.U[i] + dUFb[i];
-          if (!Number.isFinite(UFb[i])) ok = false;
+      }
+
+      let dUAct = this._truncate(this.U, dUProp);
+      let Ucand = new Float64Array(2 * N);
+      for (let i = 0; i < 2 * N; i++) Ucand[i] = this.U[i] + dUAct[i];
+
+      let allFinite = true;
+      for (let i = 0; i < 2 * N; i++) { if (!Number.isFinite(Ucand[i])) { allFinite = false; break; } }
+      let evCand = allFinite ? this._eval(Ucand, epsCur, true) : null;
+      const eCur = this.ev.energy;
+      let eCand = evCand ? evCand.energy : Infinity;
+      const tolMult = this.energyType === 'untangle' ? 1.5 : 1.05;
+
+      if (!Number.isFinite(eCand) || (eCand > tolMult * eCur && eCand > tolMult * this.eBest)) {
+        this.safeguardTriggers++;
+        let accepted = false;
+        for (let j = 1; j <= 4; j++) {
+          const sc = Math.pow(0.5, j);
+          const scaled = new Float64Array(2 * N);
+          for (let i = 0; i < 2 * N; i++) scaled[i] = sc * dUAct[i];
+          const dUTry = this._truncate(this.U, scaled);
+          const UTry = new Float64Array(2 * N);
+          let ok = true;
+          for (let i = 0; i < 2 * N; i++) {
+            UTry[i] = this.U[i] + dUTry[i];
+            if (!Number.isFinite(UTry[i])) ok = false;
+          }
+          if (!ok) continue;
+          const evTry = this._eval(UTry, epsCur, true);
+          if (Number.isFinite(evTry.energy) && evTry.energy <= 1.02 * eCur) {
+            dUAct = dUTry; Ucand = UTry; evCand = evTry; eCand = evTry.energy;
+            accepted = true;
+            break;
+          }
         }
-        if (ok) {
-          const evFb = this._eval(UFb, epsCur);
-          if (Number.isFinite(evFb.energy) && evFb.energy < eCand) {
-            dUAct = dUFb; Ucand = UFb; evCand = evFb; eCand = evFb.energy;
+        if (!accepted && this.ev.localStep) {
+          const fbScale = this.energyType === 'untangle' ? 0.3 : 0.5;
+          const fb = new Float64Array(2 * N);
+          for (let i = 0; i < 2 * N; i++) fb[i] = fbScale * this.ev.localStep[i];
+          if (!this.pinBoundary) {
+            let sx = 0, sy = 0;
+            for (let i = 0; i < N; i++) { sx += fb[2 * i]; sy += fb[2 * i + 1]; }
+            sx /= N; sy /= N;
+            for (let i = 0; i < N; i++) { fb[2 * i] -= sx; fb[2 * i + 1] -= sy; }
+          }
+          const dUFb = this._truncate(this.U, fb);
+          const UFb = new Float64Array(2 * N);
+          let ok = true;
+          for (let i = 0; i < 2 * N; i++) {
+            UFb[i] = this.U[i] + dUFb[i];
+            if (!Number.isFinite(UFb[i])) ok = false;
+          }
+          if (ok) {
+            const evFb = this._eval(UFb, epsCur, true);
+            if (Number.isFinite(evFb.energy) && evFb.energy < eCand) {
+              dUAct = dUFb; Ucand = UFb; evCand = evFb; eCand = evFb.energy;
+            }
           }
         }
       }
-    }
 
-    if (evCand && Number.isFinite(eCand)) {
-      this.U = Ucand;
-      if (this.state && vecCur) {
-        const rmsProp = rms2d(dUProp);
-        const rmsAct = rms2d(dUAct);
-        const ratio = rmsProp > 1e-12 ? Math.max(0.1, Math.min(1.0, rmsAct / rmsProp)) : 1.0;
-        this.state.s = Math.max(0.04, Math.min(20.0, sCur * ratio));
-        this.state.sEff = Math.max(1e-12, sEffCur * ratio);
-        this.state.lastTruncRatio = ratio;
-        if (this.state.vecHist.length > 0) {
-          this.state.vecHist.pop();
-          this.state.vecHist.unshift(vecCur);
-          this.state.duHist.pop();
-          this.state.duHist.unshift(dUAct);
+      if (evCand && Number.isFinite(eCand)) {
+        this.U = Ucand;
+        if (this.state && vecCur) {
+          const rmsProp = rms2d(dUProp);
+          const rmsAct = rms2d(dUAct);
+          const ratio = rmsProp > 1e-12 ? Math.max(0.1, Math.min(1.0, rmsAct / rmsProp)) : 1.0;
+          this.state.s = Math.max(0.04, Math.min(20.0, sCur * ratio));
+          this.state.sEff = Math.max(1e-12, sEffCur * ratio);
+          this.state.lastTruncRatio = ratio;
+          if (this.state.vecHist.length > 0) {
+            this.state.vecHist.pop();
+            this.state.vecHist.unshift(vecCur);
+            this.state.duHist.pop();
+            this.state.duHist.unshift(dUAct);
+          }
         }
+        this.iter++;
+        const epsNext = untangleEpsAt(this.iter, this.maxIters);
+        this.ev = (this.energyType === 'untangle' && epsNext !== epsCur)
+          ? this._eval(this.U, epsNext, true)
+          : evCand;
+        if (eCand < this.eBest) this.eBest = eCand;
       }
-      this.iter++;
-      const epsNext = untangleEpsAt(this.iter, this.maxIters);
-      this.ev = (this.energyType === 'untangle' && epsNext !== epsCur)
-        ? this._eval(this.U, epsNext)
-        : evCand;
-      if (eCand < this.eBest) this.eBest = eCand;
     }
 
     const dtMs = performance.now() - t0;

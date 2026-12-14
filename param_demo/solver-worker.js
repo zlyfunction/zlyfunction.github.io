@@ -54,7 +54,8 @@ function buildSessions(mesh, opts) {
     const neuralOpts = { ...opts, method: 'neural' };
     session = new ParameterizationSession(mesh, model, neuralOpts);
     // Share exact same initial UInit (zero duplicate Tutte solve!)
-    const baseOpts = { ...opts, method: 'diag_newton', UInit: session.U };
+    const oppMethod = opts.opponentMethod || 'lbfgs';
+    const baseOpts = { ...opts, method: oppMethod, UInit: session.U };
     baseSession = new ParameterizationSession(mesh, null, baseOpts);
   } else {
     session = new ParameterizationSession(mesh, model, opts);

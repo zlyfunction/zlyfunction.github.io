@@ -320,6 +320,16 @@ class Surface3DView {
 const urlParams = new URLSearchParams(window.location.search);
 const initialPreset = urlParams.get('preset') || 'spot';
 const initialCompare = urlParams.get('compare') === '1' || urlParams.get('compare') === 'true';
+const initialOpponent = ['lbfgs', 'slim', 'diag_newton'].includes(urlParams.get('vs'))
+  ? urlParams.get('vs')
+  : 'lbfgs';
+
+const SOLVER_LABELS = {
+  neural: { en: 'Neural Multigrid', zh: '神经多重网格', shortEn: 'Neural', shortZh: '神经' },
+  lbfgs: { en: 'L-BFGS (m=10)', zh: 'L-BFGS (m=10)', shortEn: 'L-BFGS', shortZh: 'L-BFGS' },
+  slim: { en: 'SLIM (Global)', zh: 'SLIM (全局求解)', shortEn: 'SLIM', shortZh: 'SLIM' },
+  diag_newton: { en: 'Diagonal Newton', zh: '对角牛顿法', shortEn: 'DiagNewton', shortZh: '对角牛顿' },
+};
 
 const state = {
   lang: 'en',
@@ -327,7 +337,8 @@ const state = {
   preset: initialPreset,
   customObj: null,
   compareMode: initialCompare,
-  compareView: 'uv', // 'uv' | '3d' (what both panes display in Split Compare mode)
+  compareView: 'uv', // 'uv' | '3d'
+  opponentMethod: initialOpponent, // 'lbfgs' | 'slim' | 'diag_newton'
   method: 'neural',
   energyType: 'sd',
   useBoundaryRepulsion: false,
@@ -592,16 +603,18 @@ function drawSparkline() {
   svg.innerHTML = html;
 
   const legend = document.getElementById('sparkLegend');
+  const oppMeta = SOLVER_LABELS[state.opponentMethod] || SOLVER_LABELS.lbfgs;
   if (state.compareMode) {
     const nLbl = state.lang === 'zh' ? '神经多重网格' : 'Neural';
-    const bLbl = state.lang === 'zh' ? '对角牛顿' : 'DiagNewton';
+    const bLbl = state.lang === 'zh' ? oppMeta.shortZh : oppMeta.shortEn;
     legend.innerHTML = `<span class="leg-cur">● ${nLbl}</span> <span class="leg-base">╌ ${bLbl}</span>`;
   } else {
-    const curName = state.method === 'neural' ? (state.lang === 'zh' ? '神经多重网格' : 'Neural') : 'DiagNewton';
+    const curMeta = SOLVER_LABELS[state.method] || SOLVER_LABELS.neural;
+    const curName = state.lang === 'zh' ? curMeta.shortZh : curMeta.shortEn;
     legend.innerHTML = `<span class="leg-cur">● ${curName}</span>`;
   }
 
-  // Live advantage callout badge in Split Compare mode
+  // Live advantage / parity callout badge in Split Compare mode
   const advEl = document.getElementById('raceAdvantage');
   if (state.compareMode && state.lastStats && state.lastBaseStats && state.lastStats.iter >= 3) {
     const sn = state.lastStats;
@@ -609,7 +622,7 @@ function drawSparkline() {
     let badgeText = '';
     if (state.energyType === 'untangle' && sb.numFlipped > sn.numFlipped) {
       badgeText = state.lang === 'zh'
-        ? `神经 ${sn.numFlipped} 翻转 vs 局部 ${sb.numFlipped} 翻转`
+        ? `神经 ${sn.numFlipped} 翻转 vs ${oppMeta.shortZh} ${sb.numFlipped} 翻转`
         : `${sn.numFlipped} flips vs. ${sb.numFlipped} flips`;
     } else if (state.energyType === 'sd') {
       const exN = Math.max(sn.pureEnergy - 2.0, 1e-4);
@@ -619,6 +632,11 @@ function drawSparkline() {
         badgeText = state.lang === 'zh'
           ? `超额扭曲低 ${ratio.toFixed(1)}×`
           : `${ratio.toFixed(1)}× lower distortion`;
+      } else if (state.opponentMethod === 'slim' && sn.pureEnergy <= sb.pureEnergy * 1.08) {
+        const pct = ((sn.pureEnergy / Math.max(sb.pureEnergy, 1e-6)) - 1.0) * 100;
+        badgeText = state.lang === 'zh'
+          ? `无稀疏求解 · 紧贴 SLIM (${pct <= 0.5 ? '≈' : '+' + pct.toFixed(1) + '%'})`
+          : `Matrix-free · matches SLIM (${pct <= 0.5 ? '≈' : '+' + pct.toFixed(1) + '%'})`;
       }
     } else if (sb.pureEnergy > sn.pureEnergy * 1.15) {
       const ratio = sb.pureEnergy / Math.max(sn.pureEnergy, 1e-6);
@@ -655,6 +673,7 @@ function applyPaneVisibility() {
 
   // Show/hide Split Compare specific controls
   document.getElementById('compareViewWrap').style.display = isCompare ? 'inline-flex' : 'none';
+  document.getElementById('opponentWrap').style.display = isCompare ? 'inline-flex' : 'none';
   document.getElementById('singleSolverWrap').style.display = isCompare ? 'none' : 'inline-flex';
   document.getElementById('btnCompare').classList.toggle('active', isCompare);
   document.getElementById('sparkCard').classList.toggle('centered', isCompare);
@@ -664,10 +683,11 @@ function applyPaneVisibility() {
   const rightTitle = document.getElementById('rightPaneTitle');
   const leftHint = document.getElementById('leftPaneHint');
   const rightHint = document.getElementById('rightPaneHint');
+  const oppMeta = SOLVER_LABELS[state.opponentMethod] || SOLVER_LABELS.lbfgs;
 
   if (isCompare) {
     leftTitle.innerHTML = `<span class="dot dot-neural"></span><span>${state.lang === 'zh' ? '神经多重网格' : 'Neural Multigrid'}</span>`;
-    rightTitle.innerHTML = `<span class="dot dot-base"></span><span>${state.lang === 'zh' ? '对角牛顿法 (局部基准)' : 'Diagonal Newton (Local)'}</span>`;
+    rightTitle.innerHTML = `<span class="dot dot-base"></span><span>${state.lang === 'zh' ? oppMeta.zh : oppMeta.en}</span>`;
     leftHint.textContent = state.compareView === '3d'
       ? (state.lang === 'zh' ? '双侧同步旋转缩放' : 'Synchronized 3D orbit')
       : (state.lang === 'zh' ? '双侧同步平移缩放 · 双击居中' : 'Synchronized UV pan & zoom · Double-click to fit');
@@ -757,6 +777,7 @@ function syncPlayButton() {
 function currentSolverOptions() {
   return {
     compareMode: state.compareMode,
+    opponentMethod: state.opponentMethod,
     method: state.method,
     energyType: state.energyType,
     useBoundaryRepulsion: state.useBoundaryRepulsion,
@@ -886,7 +907,10 @@ function loadPreset(preset, autoStart = true) {
     state.energyType = 'untangle';
     state.useBoundaryRepulsion = false;
     state.shadeMode = 'distortion';
-    if (state.compareMode) state.compareView = 'uv';
+    if (state.compareMode) {
+      state.compareView = 'uv';
+      if (state.opponentMethod === 'slim') state.opponentMethod = 'lbfgs';
+    }
   } else if (preset === 'slit_saddle') {
     state.energyType = 'sd';
     state.useBoundaryRepulsion = true;
@@ -935,6 +959,7 @@ function syncControlInputs() {
     btn.classList.toggle('active', btn.dataset.preset === state.preset);
   });
   document.getElementById('selMethod').value = state.method;
+  document.getElementById('selOpponent').value = state.opponentMethod;
   document.getElementById('selEnergy').value = state.energyType;
   document.getElementById('chkBijective').checked = state.useBoundaryRepulsion;
   document.getElementById('chkWire').checked = state.showWireframe;
@@ -997,11 +1022,38 @@ document.getElementById('btnExport').addEventListener('click', () => {
 
 document.getElementById('selMethod').addEventListener('change', (e) => {
   state.method = e.target.value;
+  if (state.method === 'slim' && state.energyType === 'untangle') {
+    state.energyType = 'sd';
+    syncControlInputs();
+    setStatus(state.lang === 'zh' ? 'SLIM 需要无翻转初始解，已切回 Symmetric Dirichlet。' : 'SLIM requires flip-free initialization — switched to Symmetric Dirichlet.');
+  }
+  resetAndRun(true);
+});
+
+document.getElementById('selOpponent').addEventListener('change', (e) => {
+  state.opponentMethod = e.target.value;
+  if (state.opponentMethod === 'slim' && state.energyType === 'untangle') {
+    state.opponentMethod = 'lbfgs';
+    syncControlInputs();
+    setStatus(state.lang === 'zh' ? 'SLIM 不支持带翻转网格的解缠绕，已保留 L-BFGS 对比。' : 'SLIM requires flip-free meshes; keeping L-BFGS for foldover untangling.');
+    return;
+  }
+  applyPaneVisibility();
   resetAndRun(true);
 });
 
 document.getElementById('selEnergy').addEventListener('change', (e) => {
   state.energyType = e.target.value;
+  if (state.energyType === 'untangle') {
+    if (state.compareMode && state.opponentMethod === 'slim') {
+      state.opponentMethod = 'lbfgs';
+      syncControlInputs();
+      applyPaneVisibility();
+    } else if (!state.compareMode && state.method === 'slim') {
+      state.method = 'lbfgs';
+      syncControlInputs();
+    }
+  }
   resetAndRun(true);
 });
 
