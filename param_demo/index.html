@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Neural Parameterization — Interactive Demo</title>
-  <meta name="description" content="Interactive in-browser Neural Parameterization demo: upload any .obj surface mesh and optimize injective UV parameterizations live.">
+  <meta name="description" content="Interactive in-browser Neural Parameterization demo: upload any .obj surface mesh and compare live neural multigrid optimization against local baselines.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Google+Sans+Text:wght@400;500;600&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -43,12 +43,14 @@
       --accent: #1a73e8;
       --accent-hover: #1765cc;
       --accent-soft: #e8f0fe;
+      --orange: #ea580c;
+      --orange-soft: rgba(249, 115, 22, 0.14);
       --ok: #137333;
       --ok-bg: #e6f4ea;
       --warn: #c5221f;
       --warn-bg: #fce8e6;
       --shadow: 0 2px 10px rgba(60, 64, 67, 0.12);
-      --glass: rgba(255, 255, 255, 0.88);
+      --glass: rgba(255, 255, 255, 0.9);
       --font-display: 'Google Sans', 'Roboto', system-ui, -apple-system, sans-serif;
       --font-sans: 'Google Sans Text', 'Roboto', system-ui, -apple-system, sans-serif;
       --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -67,12 +69,14 @@
       --accent: #8ab4f8;
       --accent-hover: #aecbfa;
       --accent-soft: rgba(138, 180, 248, 0.16);
+      --orange: #fb923c;
+      --orange-soft: rgba(251, 146, 60, 0.16);
       --ok: #81c995;
       --ok-bg: rgba(129, 201, 149, 0.14);
       --warn: #f28b82;
       --warn-bg: rgba(242, 139, 130, 0.16);
       --shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-      --glass: rgba(32, 34, 39, 0.88);
+      --glass: rgba(32, 34, 39, 0.9);
     }
 
     html, body {
@@ -98,7 +102,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 18px;
+      padding: 9px 18px;
       background: var(--surface);
       border-bottom: 1px solid var(--border-light);
       z-index: 20;
@@ -179,6 +183,7 @@
       font-weight: 500;
       cursor: pointer;
       transition: all 0.15s;
+      white-space: nowrap;
     }
     .icon-btn:hover {
       color: var(--text);
@@ -186,12 +191,40 @@
       background: var(--accent-soft);
     }
 
+    .compare-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 999px;
+      border: 1.5px solid var(--orange);
+      background: var(--orange-soft);
+      color: var(--orange);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+      white-space: nowrap;
+    }
+    .compare-btn:hover {
+      filter: brightness(1.06);
+      transform: translateY(-0.5px);
+    }
+    .compare-btn.active {
+      background: var(--orange);
+      color: #fff;
+      box-shadow: 0 0 0 3px var(--orange-soft);
+    }
+    [data-theme="dark"] .compare-btn.active { color: #181a1e; }
+
     .upload-btn {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       height: 32px;
-      padding: 0 14px;
+      padding: 0 13px;
       border-radius: 999px;
       border: 1px solid var(--accent);
       background: var(--accent);
@@ -201,6 +234,7 @@
       font-weight: 500;
       cursor: pointer;
       transition: all 0.15s;
+      white-space: nowrap;
     }
     [data-theme="dark"] .upload-btn { color: #181a1e; font-weight: 600; }
     .upload-btn:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
@@ -211,8 +245,8 @@
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 10px 14px;
-      padding: 8px 18px;
+      gap: 8px 14px;
+      padding: 7px 18px;
       background: var(--surface);
       border-bottom: 1px solid var(--border-light);
       z-index: 15;
@@ -222,12 +256,12 @@
     .presets {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
     }
 
     .toolbar-label {
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 500;
       color: var(--text-tertiary);
       text-transform: uppercase;
@@ -236,7 +270,7 @@
     }
 
     .preset-chip {
-      padding: 5px 11px;
+      padding: 4px 10px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--surface);
@@ -248,10 +282,7 @@
       transition: all 0.14s;
       white-space: nowrap;
     }
-    .preset-chip:hover {
-      border-color: var(--accent);
-      color: var(--text);
-    }
+    .preset-chip:hover { border-color: var(--accent); color: var(--text); }
     .preset-chip.active {
       background: var(--accent-soft);
       border-color: var(--accent);
@@ -262,15 +293,15 @@
     .telemetry {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       flex-wrap: wrap;
     }
 
     .stat-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
+      gap: 5px;
+      padding: 3px 9px;
       border-radius: 8px;
       background: var(--surface-pill);
       font-size: 11.5px;
@@ -282,18 +313,9 @@
       color: var(--text-tertiary);
       font-size: 11px;
     }
-    .stat-pill .pill-val {
-      color: var(--text);
-      font-weight: 500;
-    }
-    .stat-pill .pill-val.ok {
-      color: var(--ok);
-      font-weight: 600;
-    }
-    .stat-pill .pill-val.warn {
-      color: var(--warn);
-      font-weight: 600;
-    }
+    .stat-pill .pill-val { color: var(--text); font-weight: 500; }
+    .stat-pill .pill-val.ok, .ok { color: var(--ok); font-weight: 600; }
+    .stat-pill .pill-val.warn, .warn { color: var(--warn); font-weight: 600; }
 
     /* ── Split Main Stage ── */
     .stage {
@@ -315,18 +337,20 @@
       border-left: 1px solid var(--border-light);
     }
 
-    #view3d, #uvCanvas {
+    .view3d, .uv-canvas {
+      position: absolute;
+      inset: 0;
       width: 100%;
       height: 100%;
       display: block;
     }
-    #view3d canvas {
+    .view3d canvas {
       width: 100% !important;
       height: 100% !important;
       display: block;
     }
-    #uvCanvas { cursor: grab; touch-action: none; }
-    #uvCanvas:active { cursor: grabbing; }
+    .uv-canvas { cursor: grab; touch-action: none; }
+    .uv-canvas:active { cursor: grabbing; }
 
     .pane-badge {
       position: absolute;
@@ -335,17 +359,18 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 5px 11px;
+      padding: 5px 12px;
       border-radius: 999px;
       background: var(--glass);
       backdrop-filter: blur(10px);
       -webkit-backdrop-filter: blur(10px);
       border: 1px solid var(--border-light);
       font-size: 12px;
-      font-weight: 500;
+      font-weight: 600;
       color: var(--text);
       pointer-events: none;
       box-shadow: var(--shadow);
+      z-index: 5;
     }
     .pane-badge .sub {
       font-family: var(--font-mono);
@@ -353,6 +378,29 @@
       color: var(--text-secondary);
       font-weight: 400;
     }
+    .pane-metric {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding-left: 6px;
+      border-left: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 400;
+      color: var(--text-secondary);
+    }
+    .pane-metric b { color: var(--text); font-weight: 600; }
+
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .dot-neural { background: var(--accent); }
+    .dot-base { background: #f97316; }
 
     .pane-hint {
       position: absolute;
@@ -366,9 +414,10 @@
       border-radius: 999px;
       border: 1px solid var(--border-light);
       pointer-events: none;
+      z-index: 5;
     }
 
-    /* Colorbar legend inside 2D UV pane */
+    /* Colorbar legend inside right pane */
     .colorbar-card {
       position: absolute;
       top: 12px;
@@ -383,6 +432,7 @@
       color: var(--text-secondary);
       pointer-events: none;
       width: 162px;
+      z-index: 5;
     }
     .colorbar-title {
       font-weight: 600;
@@ -405,36 +455,61 @@
       font-size: 10px;
     }
 
-    /* Live Sparkline card */
+    /* Live Sparkline / Dual-Curve Race Card */
     .spark-card {
       position: absolute;
       bottom: 12px;
       right: 14px;
-      padding: 8px 12px 6px;
-      border-radius: 12px;
+      padding: 9px 12px 6px;
+      border-radius: 14px;
       background: var(--glass);
-      backdrop-filter: blur(10px);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
       border: 1px solid var(--border-light);
       box-shadow: var(--shadow);
-      width: 256px;
+      width: 286px;
       pointer-events: none;
+      z-index: 10;
+      transition: left 0.2s ease, right 0.2s ease, transform 0.2s ease;
+    }
+    .spark-card.centered {
+      right: auto;
+      left: 50%;
+      transform: translateX(-50%);
+      border-color: var(--border);
     }
     .spark-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       font-size: 11px;
-      margin-bottom: 2px;
+      margin-bottom: 3px;
     }
-    .spark-title { font-weight: 600; color: var(--text); }
+    .spark-title { font-weight: 600; color: var(--text); white-space: nowrap; }
     .spark-legend {
       font-family: var(--font-mono);
       font-size: 10px;
       display: flex;
       gap: 8px;
+      white-space: nowrap;
     }
-    .leg-cur { color: var(--accent); }
-    .leg-prev { color: var(--text-tertiary); }
+    .leg-cur { color: var(--accent); font-weight: 600; }
+    .leg-base { color: #f97316; font-weight: 600; }
+
+    .race-advantage {
+      display: none;
+      margin-top: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      color: var(--ok);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+    }
+    .race-advantage.show { display: block; }
 
     /* ── Bottom Control Dock ── */
     footer.controls-bar {
@@ -442,8 +517,8 @@
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 10px 16px;
-      padding: 10px 18px;
+      gap: 8px 14px;
+      padding: 9px 18px;
       background: var(--surface);
       border-top: 1px solid var(--border-light);
       z-index: 20;
@@ -462,8 +537,8 @@
       align-items: center;
       justify-content: center;
       gap: 6px;
-      height: 34px;
-      padding: 0 14px;
+      height: 33px;
+      padding: 0 13px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--surface);
@@ -485,14 +560,10 @@
       background: var(--accent);
       border-color: var(--accent);
       color: #fff;
-      min-width: 112px;
+      min-width: 108px;
     }
     [data-theme="dark"] .btn-primary { color: #181a1e; font-weight: 600; }
-    .btn-primary:hover {
-      background: var(--accent-hover);
-      border-color: var(--accent-hover);
-      color: #fff;
-    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
     [data-theme="dark"] .btn-primary:hover { color: #181a1e; }
     .btn-primary.running {
       background: var(--surface-pill);
@@ -508,8 +579,8 @@
       color: var(--text-secondary);
     }
     select {
-      height: 32px;
-      padding: 0 10px;
+      height: 31px;
+      padding: 0 9px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--surface);
@@ -525,7 +596,7 @@
       border-radius: 8px;
       overflow: hidden;
     }
-    .shade-btn {
+    .shade-btn, .cview-btn {
       height: 30px;
       padding: 0 10px;
       border: none;
@@ -537,8 +608,8 @@
       cursor: pointer;
       transition: all 0.14s;
     }
-    .shade-btn + .shade-btn { border-left: 1px solid var(--border); }
-    .shade-btn.active {
+    .shade-btn + .shade-btn, .cview-btn + .cview-btn { border-left: 1px solid var(--border); }
+    .shade-btn.active, .cview-btn.active {
       background: var(--accent-soft);
       color: var(--accent);
       font-weight: 600;
@@ -548,7 +619,7 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      height: 32px;
+      height: 31px;
       padding: 0 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -567,23 +638,19 @@
       font-size: 12px;
       color: var(--text-secondary);
     }
-    .range-wrap input[type="range"] {
-      width: 68px;
-      accent-color: var(--accent);
-      cursor: pointer;
-    }
+    .range-wrap input[type="range"] { width: 64px; accent-color: var(--accent); cursor: pointer; }
 
     /* Status Toast */
     #statusToast {
       position: fixed;
-      bottom: 112px;
+      bottom: 118px;
       left: 50%;
       transform: translateX(-50%) translateY(10px);
       padding: 8px 16px;
       border-radius: 999px;
       background: var(--text);
       color: var(--bg);
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 500;
       box-shadow: var(--shadow);
       opacity: 0;
@@ -593,15 +660,8 @@
       max-width: min(560px, 90vw);
       text-align: center;
     }
-    #statusToast.show {
-      opacity: 1;
-      transform: translateX(-50%) translateY(0);
-    }
-    #statusToast.error {
-      background: var(--warn);
-      color: #fff;
-      pointer-events: auto;
-    }
+    #statusToast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    #statusToast.error { background: var(--warn); color: #fff; pointer-events: auto; }
 
     /* Drag-and-drop overlay */
     #dropOverlay {
@@ -617,10 +677,7 @@
       pointer-events: none;
       transition: opacity 0.18s;
     }
-    #dropOverlay.active {
-      opacity: 1;
-      pointer-events: auto;
-    }
+    #dropOverlay.active { opacity: 1; pointer-events: auto; }
     .drop-box {
       padding: 36px 48px;
       border-radius: 24px;
@@ -629,21 +686,14 @@
       box-shadow: var(--shadow);
       text-align: center;
     }
-    .drop-box h2 {
-      font-family: var(--font-display);
-      font-size: 20px;
-      margin-bottom: 6px;
-    }
-    .drop-box p {
-      font-size: 13px;
-      color: var(--text-secondary);
-    }
+    .drop-box h2 { font-family: var(--font-display); font-size: 20px; margin-bottom: 6px; }
+    .drop-box p { font-size: 13px; color: var(--text-secondary); }
 
-    @media (max-width: 900px) {
+    @media (max-width: 920px) {
       .stage { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
       .pane + .pane { border-left: none; border-top: 1px solid var(--border-light); }
       .title-tag { display: none; }
-      .spark-card { width: 196px; }
+      .spark-card { width: 220px; }
     }
   </style>
 </head>
@@ -664,6 +714,13 @@
       </div>
 
       <div class="header-actions">
+        <button id="btnCompare" class="compare-btn" title="Race Neural Multigrid vs. Diagonal Newton side-by-side">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="14" height="14">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <line x1="12" y1="4" x2="12" y2="20"/>
+          </svg>
+          <span data-en="Split Compare" data-zh="同屏对比">Split Compare</span>
+        </button>
         <input id="objFileInput" type="file" accept=".obj" hidden>
         <button id="btnUpload" class="upload-btn" title="Upload a disk or closed genus-0 .obj triangle mesh">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" width="14" height="14">
@@ -685,14 +742,15 @@
 
     <div class="toolbar">
       <div class="presets">
-        <span class="toolbar-label" data-en="Meshes" data-zh="示例网格">Meshes</span>
+        <span class="toolbar-label" data-en="Meshes" data-zh="示例">Meshes</span>
         <button class="preset-chip active" data-preset="spot">Spot (5.9K)</button>
-        <button class="preset-chip" data-preset="ogre">Ogre (5.1K)</button>
+        <button class="preset-chip" data-preset="alligator" data-en="Alligator (6.0K)" data-zh="鳄鱼 (6.0K)">Alligator (6.0K)</button>
+        <button class="preset-chip" data-preset="elephant" data-en="Elephant (12.1K)" data-zh="大象 (12.1K)">Elephant (12.1K)</button>
+        <button class="preset-chip" data-preset="snail" data-en="Snail (1.7K)" data-zh="蜗牛 (1.7K)">Snail (1.7K)</button>
         <button class="preset-chip" data-preset="bunny">Bunny (18.6K)</button>
-        <button class="preset-chip" data-preset="slit_saddle" data-en="Slit-Saddle (Bijective)" data-zh="切缝马鞍面 (全局双射)">Slit-Saddle (Bijective)</button>
-        <button class="preset-chip" data-preset="deep_dome" data-en="Deep Dome" data-zh="深穹顶">Deep Dome</button>
-        <button class="preset-chip" data-preset="gaussian_peaks" data-en="Gaussian Peaks" data-zh="多峰曲面">Gaussian Peaks</button>
-        <button class="preset-chip" data-preset="flip_patch" data-en="Flip Patch (Untangle)" data-zh="折叠片 (解缠绕)">Flip Patch (Untangle)</button>
+        <button class="preset-chip" data-preset="twisted_ribbon" data-en="Twisted Ribbon" data-zh="扭转丝带">Twisted Ribbon</button>
+        <button class="preset-chip" data-preset="slit_saddle" data-en="Slit-Saddle (Bijective)" data-zh="切缝马鞍 (防自交)">Slit-Saddle (Bijective)</button>
+        <button class="preset-chip" data-preset="flip_patch" data-en="Flip Patch (Untangle)" data-zh="折叠解缠绕">Flip Patch (Untangle)</button>
       </div>
 
       <div class="telemetry">
@@ -706,18 +764,22 @@
 
     <main class="stage">
       <section class="pane">
-        <div id="view3d"></div>
+        <div id="view3dLeft" class="view3d"></div>
+        <canvas id="uvCanvasLeft" class="uv-canvas" style="display:none;"></canvas>
         <div class="pane-badge">
-          <span data-en="3D Surface" data-zh="3D 曲面">3D Surface</span>
+          <span id="leftPaneTitle" data-en="3D Surface" data-zh="3D 曲面">3D Surface</span>
           <span id="meshInfoBadge" class="sub">Loading...</span>
+          <span id="leftMetricBadge" class="pane-metric" style="display:none;"></span>
         </div>
-        <div class="pane-hint" data-en="Drag to orbit · Scroll to zoom · Drop any .obj file here" data-zh="左键旋转 · 滚轮缩放 · 可直接拖入任意 .obj 网格">Drag to orbit · Scroll to zoom · Drop any .obj file here</div>
+        <div id="leftPaneHint" class="pane-hint" data-en="Drag to orbit · Scroll to zoom · Drop any .obj file here" data-zh="左键旋转 · 滚轮缩放 · 可直接拖入任意 .obj 网格">Drag to orbit · Scroll to zoom · Drop any .obj file here</div>
       </section>
 
       <section class="pane">
-        <canvas id="uvCanvas"></canvas>
+        <div id="view3dRight" class="view3d" style="display:none;"></div>
+        <canvas id="uvCanvasRight" class="uv-canvas"></canvas>
         <div class="pane-badge">
-          <span data-en="2D UV Parameterization" data-zh="2D UV 参数化">2D UV Parameterization</span>
+          <span id="rightPaneTitle" data-en="2D UV Parameterization" data-zh="2D UV 参数化">2D UV Parameterization</span>
+          <span id="rightMetricBadge" class="pane-metric" style="display:none;"></span>
         </div>
         <div class="colorbar-card">
           <div class="colorbar-title">
@@ -727,15 +789,17 @@
           <div class="colorbar-grad"></div>
           <div class="colorbar-ticks"><span>2.0 (ideal)</span><span>4.0</span><span>10+</span></div>
         </div>
-        <div class="spark-card">
-          <div class="spark-head">
-            <span class="spark-title" data-en="Energy Convergence (log)" data-zh="能量收敛曲线 (对数)">Energy Convergence (log)</span>
-            <div id="sparkLegend" class="spark-legend"></div>
-          </div>
-          <svg id="sparkSvg" viewBox="0 0 230 64" width="230" height="64"></svg>
-        </div>
-        <div class="pane-hint" data-en="Drag to pan · Scroll to zoom · Double-click to fit" data-zh="拖拽平移 · 滚轮缩放 · 双击自适应居中">Drag to pan · Scroll to zoom · Double-click to fit</div>
+        <div id="rightPaneHint" class="pane-hint" data-en="Drag to pan · Scroll to zoom · Double-click to fit" data-zh="拖拽平移 · 滚轮缩放 · 双击自适应居中">Drag to pan · Scroll to zoom · Double-click to fit</div>
       </section>
+
+      <div id="sparkCard" class="spark-card">
+        <div class="spark-head">
+          <span class="spark-title" data-en="Energy Convergence (log)" data-zh="能量收敛曲线 (对数)">Energy Convergence (log)</span>
+          <div id="sparkLegend" class="spark-legend"></div>
+        </div>
+        <svg id="sparkSvg" viewBox="0 0 260 68" width="260" height="68"></svg>
+        <div id="raceAdvantage" class="race-advantage"></div>
+      </div>
     </main>
 
     <footer class="controls-bar">
@@ -747,7 +811,15 @@
       </div>
 
       <div class="ctrl-group">
-        <label class="field">
+        <div id="compareViewWrap" class="field" style="display:none;">
+          <span data-en="Compare View" data-zh="对比视图">Compare View</span>
+          <div class="seg-group" role="group" aria-label="Split compare view type">
+            <button class="cview-btn active" data-cview="uv" data-en="2D UV" data-zh="2D UV">2D UV</button>
+            <button class="cview-btn" data-cview="3d" data-en="3D Surface" data-zh="3D 曲面">3D Surface</button>
+          </div>
+        </div>
+
+        <label id="singleSolverWrap" class="field">
           <span data-en="Solver" data-zh="求解器">Solver</span>
           <select id="selMethod">
             <option value="neural" data-en="Neural Multigrid" data-zh="神经多重网格">Neural Multigrid</option>

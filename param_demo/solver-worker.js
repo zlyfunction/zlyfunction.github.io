@@ -1,4 +1,4 @@
-// Web Worker running the Neural Parameterization solver off the main thread.
+// Web Worker running Neural Parameterization (single or synchronized Split Race vs. Diagonal Newton).
 import {
   parseOBJ,
   buildDiskMesh,
@@ -9,9 +9,19 @@ import {
   exportParameterizedOBJ,
 } from './engine.js';
 
+const OBJ_PRESETS = {
+  spot: 'Spot (5.9K)',
+  alligator: 'Alligator (6.0K)',
+  elephant: 'Elephant (12.1K)',
+  snail: 'Snail (1.7K)',
+  bunny: 'Bunny (18.6K)',
+};
+
 let model = null;
 let currentMesh = null;
 let session = null;
+let baseSession = null;
+let compareMode = false;
 let running = false;
 let loopTimer = null;
 
@@ -38,61 +48,100 @@ function stopLoop() {
   }
 }
 
-function sendMeshInit(mesh, sess, initMs) {
-  const U32 = new Float32Array(sess.U);
+function buildSessions(mesh, opts) {
+  compareMode = !!opts.compareMode;
+  if (compareMode) {
+    const neuralOpts = { ...opts, method: 'neural' };
+    session = new ParameterizationSession(mesh, model, neuralOpts);
+    // Share exact same initial UInit (zero duplicate Tutte solve!)
+    const baseOpts = { ...opts, method: 'diag_newton', UInit: session.U };
+    baseSession = new ParameterizationSession(mesh, null, baseOpts);
+  } else {
+    session = new ParameterizationSession(mesh, model, opts);
+    baseSession = null;
+  }
+}
+
+function sendMeshInit(mesh, initMs) {
+  const U32 = new Float32Array(session.U);
   const V32 = new Float32Array(mesh.V);
   const F32 = new Int32Array(mesh.F);
   const bndLoop = new Int32Array(mesh.boundaryLoop);
-  const triE = new Float32Array(sess.ev.triEnergy);
-  const numCross = countBoundaryIntersections(sess.U, mesh.boundaryEdges);
+  const triE = new Float32Array(session.ev.triEnergy);
+  const numCross = countBoundaryIntersections(session.U, mesh.boundaryEdges);
 
-  self.postMessage(
-    {
-      type: 'mesh_ready',
-      name: mesh.name,
-      numVertices: mesh.numVertices,
-      numFaces: mesh.numFaces,
-      numLevels: mesh.coarseLevels.length,
-      wasCut: mesh.wasCut,
-      initMs,
-      V: V32,
-      F: F32,
-      U: U32,
-      boundaryLoop: bndLoop,
-      triEnergy: triE,
-      stats: {
-        iter: 0,
-        maxIters: sess.maxIters,
-        energy: sess.ev.energy,
-        pureEnergy: sess.ev.energy,
-        eInit: sess.eInit,
-        numFlipped: sess.ev.numFlipped,
-        numCrossings: numCross,
-        minDet: sess.ev.minDet,
-        safeguardTriggers: 0,
-        dtMs: 0,
-      },
-    },
-    [V32.buffer, F32.buffer, U32.buffer, bndLoop.buffer, triE.buffer]
-  );
+  const initStats = {
+    iter: 0,
+    maxIters: session.maxIters,
+    energy: session.ev.energy,
+    pureEnergy: session.ev.energy,
+    eInit: session.eInit,
+    numFlipped: session.ev.numFlipped,
+    numCrossings: numCross,
+    minDet: session.ev.minDet,
+    safeguardTriggers: 0,
+    dtMs: 0,
+  };
+
+  const payload = {
+    type: 'mesh_ready',
+    compareMode,
+    name: mesh.name,
+    numVertices: mesh.numVertices,
+    numFaces: mesh.numFaces,
+    numLevels: mesh.coarseLevels.length,
+    wasCut: mesh.wasCut,
+    initMs,
+    V: V32,
+    F: F32,
+    U: U32,
+    boundaryLoop: bndLoop,
+    triEnergy: triE,
+    stats: initStats,
+  };
+  const transfers = [V32.buffer, F32.buffer, U32.buffer, bndLoop.buffer, triE.buffer];
+
+  if (compareMode && baseSession) {
+    const baseU32 = new Float32Array(baseSession.U);
+    const baseTriE = new Float32Array(baseSession.ev.triEnergy);
+    payload.baseU = baseU32;
+    payload.baseTriEnergy = baseTriE;
+    payload.baseStats = { ...initStats };
+    transfers.push(baseU32.buffer, baseTriE.buffer);
+  }
+
+  self.postMessage(payload, transfers);
 }
 
-function sendStepUpdate(stats) {
+function sendStepUpdate(stats, baseStats) {
   const U32 = new Float32Array(session.U);
   const triE = new Float32Array(session.ev.triEnergy);
-  self.postMessage(
-    {
-      type: 'step',
-      U: U32,
-      triEnergy: triE,
-      stats: {
-        ...stats,
-        maxIters: session.maxIters,
-        eInit: session.eInit,
-      },
+  const payload = {
+    type: 'step',
+    compareMode,
+    U: U32,
+    triEnergy: triE,
+    stats: {
+      ...stats,
+      maxIters: session.maxIters,
+      eInit: session.eInit,
     },
-    [U32.buffer, triE.buffer]
-  );
+  };
+  const transfers = [U32.buffer, triE.buffer];
+
+  if (compareMode && baseSession && baseStats) {
+    const baseU32 = new Float32Array(baseSession.U);
+    const baseTriE = new Float32Array(baseSession.ev.triEnergy);
+    payload.baseU = baseU32;
+    payload.baseTriEnergy = baseTriE;
+    payload.baseStats = {
+      ...baseStats,
+      maxIters: baseSession.maxIters,
+      eInit: baseSession.eInit,
+    };
+    transfers.push(baseU32.buffer, baseTriE.buffer);
+  }
+  self.postMessage(payload, transfers);
 }
 
 function runTick() {
@@ -104,13 +153,13 @@ function runTick() {
   }
   try {
     const stats = session.step();
-    sendStepUpdate(stats);
+    const baseStats = compareMode && baseSession ? baseSession.step() : null;
+    sendStepUpdate(stats, baseStats);
     if (session.iter >= session.maxIters) {
       running = false;
       self.postMessage({ type: 'done', iter: session.iter });
       return;
     }
-    // Yield briefly so incoming pause/reset/upload messages are processed immediately
     loopTimer = setTimeout(runTick, 0);
   } catch (err) {
     running = false;
@@ -132,21 +181,18 @@ self.onmessage = async (ev) => {
       await ensureModel();
       const t0 = performance.now();
       let mesh;
-      if (msg.preset === 'spot' || msg.preset === 'ogre' || msg.preset === 'bunny') {
+      if (OBJ_PRESETS[msg.preset]) {
         const resp = await fetch(`./assets/meshes/${msg.preset}.obj`);
         if (!resp.ok) throw new Error(`Failed to fetch preset mesh ${msg.preset}.`);
         const text = await resp.text();
         const parsed = parseOBJ(text);
-        const niceName =
-          msg.preset === 'spot' ? 'Spot (5.9K)' :
-          msg.preset === 'ogre' ? 'Ogre (5.1K)' : 'Bunny (18.6K)';
-        mesh = buildDiskMesh(parsed.V, parsed.F, niceName);
+        mesh = buildDiskMesh(parsed.V, parsed.F, OBJ_PRESETS[msg.preset]);
       } else {
         mesh = generateProceduralMesh(msg.preset);
       }
       currentMesh = mesh;
-      session = new ParameterizationSession(currentMesh, model, msg.options || {});
-      sendMeshInit(currentMesh, session, performance.now() - t0);
+      buildSessions(currentMesh, msg.options || {});
+      sendMeshInit(currentMesh, performance.now() - t0);
       if (msg.autoStart) {
         running = true;
         loopTimer = setTimeout(runTick, 0);
@@ -160,8 +206,8 @@ self.onmessage = async (ev) => {
       const t0 = performance.now();
       const parsed = parseOBJ(msg.text);
       currentMesh = buildDiskMesh(parsed.V, parsed.F, msg.name || 'Uploaded Mesh');
-      session = new ParameterizationSession(currentMesh, model, msg.options || {});
-      sendMeshInit(currentMesh, session, performance.now() - t0);
+      buildSessions(currentMesh, msg.options || {});
+      sendMeshInit(currentMesh, performance.now() - t0);
       if (msg.autoStart) {
         running = true;
         loopTimer = setTimeout(runTick, 0);
@@ -174,8 +220,8 @@ self.onmessage = async (ev) => {
       if (!currentMesh) return;
       await ensureModel();
       const t0 = performance.now();
-      session = new ParameterizationSession(currentMesh, model, msg.options || {});
-      sendMeshInit(currentMesh, session, performance.now() - t0);
+      buildSessions(currentMesh, msg.options || {});
+      sendMeshInit(currentMesh, performance.now() - t0);
       if (msg.autoStart) {
         running = true;
         loopTimer = setTimeout(runTick, 0);
@@ -187,6 +233,7 @@ self.onmessage = async (ev) => {
       if (!session) return;
       if (session.iter >= session.maxIters) {
         session.maxIters = session.iter + 100;
+        if (baseSession) baseSession.maxIters = session.maxIters;
       }
       if (!running) {
         running = true;
@@ -204,9 +251,13 @@ self.onmessage = async (ev) => {
     if (msg.type === 'step_once') {
       stopLoop();
       if (!session) return;
-      if (session.iter >= session.maxIters) session.maxIters = session.iter + 50;
+      if (session.iter >= session.maxIters) {
+        session.maxIters = session.iter + 50;
+        if (baseSession) baseSession.maxIters = session.maxIters;
+      }
       const stats = session.step();
-      sendStepUpdate(stats);
+      const baseStats = compareMode && baseSession ? baseSession.step() : null;
+      sendStepUpdate(stats, baseStats);
       return;
     }
 

@@ -761,6 +761,24 @@ export function generateProceduralMesh(family, seed = 42) {
     }
     return buildDiskMesh(pts, F, 'C-Shape (0.8K)');
   }
+  if (family === 'twisted_ribbon') {
+    const nLen = 46, nWid = 13;
+    const twist = 1.45 * Math.PI;
+    const bend = 0.62;
+    const pts = new Float64Array(nLen * nWid * 3);
+    for (let j = 0; j < nWid; j++) {
+      const w = -0.28 + (0.56 * j) / (nWid - 1);
+      for (let i = 0; i < nLen; i++) {
+        const u = -1.4 + (2.8 * i) / (nLen - 1);
+        const angle = twist * (u / 1.4);
+        const idx = 3 * (j * nLen + i);
+        pts[idx] = u;
+        pts[idx + 1] = w * Math.cos(angle) + bend * Math.sin(1.2 * u);
+        pts[idx + 2] = w * Math.sin(angle) + 0.35 * Math.cos(1.8 * u);
+      }
+    }
+    return buildDiskMesh(pts, triangulateGrid(nLen, nWid), 'Twisted Ribbon (1.1K)');
+  }
   if (family === 'flip_patch') {
     const nx = 24, ny = 24;
     const pts = new Float64Array(nx * ny * 3);

@@ -15,14 +15,13 @@ const YLORRD = [
 ];
 
 function sampleDistortionRGB(psi, energyType, isFlipped) {
-  if (isFlipped) return [233, 30, 99]; // vivid magenta for flipped triangles
+  if (isFlipped) return [233, 30, 99];
   let t;
   if (energyType === 'arap') {
     t = Math.log1p(Math.max(0, psi) * 18.0) / Math.log1p(18.0 * 1.2);
   } else if (energyType === 'untangle') {
     t = Math.log1p(Math.max(0, psi - 1.0) * 1.2) / Math.log1p(1.2 * 10.0);
   } else {
-    // Symmetric Dirichlet: ideal = 2.0, map [2.0, 10.0+] smoothly via log compression
     t = Math.log1p(Math.max(0, psi - 2.0) * 0.9) / Math.log1p(0.9 * 8.0);
   }
   t = Math.max(0, Math.min(1, t));
@@ -53,7 +52,6 @@ function makeCheckerTexture() {
   for (let y = 0; y < cells; y++) {
     for (let x = 0; x < cells; x++) {
       const even = (x + y) % 2 === 0;
-      // Subtle tint variation across U/V quadrants for clear orientation cue
       if (even) {
         ctx.fillStyle = '#f8fafc';
       } else {
@@ -63,7 +61,6 @@ function makeCheckerTexture() {
       ctx.fillRect(x * cell, y * cell, cell, cell);
     }
   }
-  // Crisp thin grid lines
   ctx.strokeStyle = 'rgba(15, 23, 42, 0.16)';
   ctx.lineWidth = 2;
   for (let i = 0; i <= cells; i++) {
@@ -71,7 +68,6 @@ function makeCheckerTexture() {
     ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, size); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(size, p); ctx.stroke();
   }
-  // Bolder major grid lines every 4 cells
   ctx.strokeStyle = 'rgba(15, 23, 42, 0.34)';
   ctx.lineWidth = 3.5;
   for (let i = 0; i <= cells; i += 4) {
@@ -90,250 +86,293 @@ function makeCheckerTexture() {
 }
 
 // ============================================================================
+// Reusable 3D WebGL Viewport Class (supports synchronized Split Race cameras)
+// ============================================================================
+
+const sharedCheckerTex = makeCheckerTexture();
+
+class Surface3DView {
+  constructor(container) {
+    this.container = container;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(40, 1, 0.01, 100);
+    this.camera.position.set(0, 0.45, 2.3);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.07;
+    this.controls.minDistance = 0.2;
+    this.controls.maxDistance = 12.0;
+
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 1.05);
+    this.scene.add(this.hemi);
+    const key = new THREE.DirectionalLight(0xffffff, 1.15);
+    key.position.set(2.5, 4.0, 3.0);
+    this.scene.add(key);
+    const fill = new THREE.DirectionalLight(0xdbeafe, 0.55);
+    fill.position.set(-3.0, 1.5, -2.0);
+    this.scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xfef3c7, 0.35);
+    rim.position.set(0.0, -2.5, -3.0);
+    this.scene.add(rim);
+
+    this.matChecker = new THREE.MeshStandardMaterial({
+      map: sharedCheckerTex,
+      roughness: 0.46,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    this.matDistortion = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.52,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    this.matWire = new THREE.MeshBasicMaterial({
+      color: 0x0f172a,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.14,
+    });
+    this.matSeam = new THREE.LineBasicMaterial({ color: 0xea4335 });
+
+    this.group = new THREE.Group();
+    this.scene.add(this.group);
+    this.mesh = null;
+    this.wire = null;
+    this.seam = null;
+    this.geom = null;
+  }
+
+  setTheme(dark) {
+    this.scene.background = new THREE.Color(dark ? 0x1a1c20 : 0xf4f6f9);
+    this.matWire.color.setHex(dark ? 0xe2e8f0 : 0x0f172a);
+    this.matWire.opacity = dark ? 0.16 : 0.13;
+    this.hemi.intensity = dark ? 0.92 : 1.05;
+  }
+
+  rebuild(V, F, boundaryLoop, numVertices, numFaces, U, triEnergy, opts, refit = true) {
+    this.group.clear();
+    if (this.geom) this.geom.dispose();
+
+    const pos = new Float32Array(numFaces * 9);
+    const uv = new Float32Array(numFaces * 6);
+    const col = new Float32Array(numFaces * 9);
+
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    let minZ = Infinity, maxZ = -Infinity;
+
+    for (let t = 0; t < numFaces; t++) {
+      const verts = [F[3 * t], F[3 * t + 1], F[3 * t + 2]];
+      for (let k = 0; k < 3; k++) {
+        const v = verts[k];
+        const x = V[3 * v], y = V[3 * v + 1], z = V[3 * v + 2];
+        const pIdx = 9 * t + 3 * k;
+        pos[pIdx] = x; pos[pIdx + 1] = y; pos[pIdx + 2] = z;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+    }
+
+    this.geom = new THREE.BufferGeometry();
+    this.geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    this.geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    this.geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+
+    // Smooth vertex normals averaged per original vertex
+    const vNorm = new Float32Array(numVertices * 3);
+    for (let t = 0; t < numFaces; t++) {
+      const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
+      const e1x = V[3 * i1] - V[3 * i0], e1y = V[3 * i1 + 1] - V[3 * i0 + 1], e1z = V[3 * i1 + 2] - V[3 * i0 + 2];
+      const e2x = V[3 * i2] - V[3 * i0], e2y = V[3 * i2 + 1] - V[3 * i0 + 1], e2z = V[3 * i2 + 2] - V[3 * i0 + 2];
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      for (const v of [i0, i1, i2]) {
+        vNorm[3 * v] += nx; vNorm[3 * v + 1] += ny; vNorm[3 * v + 2] += nz;
+      }
+    }
+    for (let i = 0; i < numVertices; i++) {
+      const nx = vNorm[3 * i], ny = vNorm[3 * i + 1], nz = vNorm[3 * i + 2];
+      const len = Math.hypot(nx, ny, nz) || 1;
+      vNorm[3 * i] = nx / len; vNorm[3 * i + 1] = ny / len; vNorm[3 * i + 2] = nz / len;
+    }
+    const nArr = new Float32Array(numFaces * 9);
+    for (let t = 0; t < numFaces; t++) {
+      const verts = [F[3 * t], F[3 * t + 1], F[3 * t + 2]];
+      for (let k = 0; k < 3; k++) {
+        const v = verts[k];
+        nArr[9 * t + 3 * k] = vNorm[3 * v];
+        nArr[9 * t + 3 * k + 1] = vNorm[3 * v + 1];
+        nArr[9 * t + 3 * k + 2] = vNorm[3 * v + 2];
+      }
+    }
+    this.geom.setAttribute('normal', new THREE.BufferAttribute(nArr, 3));
+
+    this.mesh = new THREE.Mesh(this.geom, opts.shadeMode === 'checker' ? this.matChecker : this.matDistortion);
+    this.group.add(this.mesh);
+
+    this.wire = new THREE.Mesh(this.geom, this.matWire);
+    this.wire.visible = opts.showWireframe;
+    this.group.add(this.wire);
+
+    const B = boundaryLoop.length;
+    const seamPos = new Float32Array((B + 1) * 3);
+    for (let i = 0; i <= B; i++) {
+      const v = boundaryLoop[i % B];
+      seamPos[3 * i] = V[3 * v] + vNorm[3 * v] * 0.0012;
+      seamPos[3 * i + 1] = V[3 * v + 1] + vNorm[3 * v + 1] * 0.0012;
+      seamPos[3 * i + 2] = V[3 * v + 2] + vNorm[3 * v + 2] * 0.0012;
+    }
+    const seamGeom = new THREE.BufferGeometry();
+    seamGeom.setAttribute('position', new THREE.BufferAttribute(seamPos, 3));
+    this.seam = new THREE.Line(seamGeom, this.matSeam);
+    this.seam.visible = opts.showSeam;
+    this.group.add(this.seam);
+
+    this.updateAttributes(F, numFaces, U, triEnergy, opts);
+
+    if (refit) {
+      const cx = 0.5 * (minX + maxX);
+      const cy = 0.5 * (minY + maxY);
+      const cz = 0.5 * (minZ + maxZ);
+      const radius = 0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 0.5;
+      this.controls.target.set(cx, cy, cz);
+      const dist = radius * 2.45;
+      this.camera.position.set(cx + dist * 0.35, cy + dist * 0.28, cz + dist * 0.92);
+      this.camera.near = Math.max(0.002, radius * 0.01);
+      this.camera.far = radius * 40;
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+    }
+  }
+
+  updateAttributes(F, numFaces, U, triEnergy, opts) {
+    if (!this.geom || !U || !triEnergy) return;
+    const uvAttr = this.geom.getAttribute('uv');
+    const colAttr = this.geom.getAttribute('color');
+    const uvArr = uvAttr.array;
+    const colArr = colAttr.array;
+    const scale = opts.uvScale;
+
+    for (let t = 0; t < numFaces; t++) {
+      const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
+      const u0x = U[2 * i0], u0y = U[2 * i0 + 1];
+      const u1x = U[2 * i1], u1y = U[2 * i1 + 1];
+      const u2x = U[2 * i2], u2y = U[2 * i2 + 1];
+
+      const uBase = 6 * t;
+      uvArr[uBase] = u0x * scale; uvArr[uBase + 1] = u0y * scale;
+      uvArr[uBase + 2] = u1x * scale; uvArr[uBase + 3] = u1y * scale;
+      uvArr[uBase + 4] = u2x * scale; uvArr[uBase + 5] = u2y * scale;
+
+      const area2 = (u1x - u0x) * (u2y - u0y) - (u1y - u0y) * (u2x - u0x);
+      const [r, g, b] = sampleDistortionRGB(triEnergy[t], opts.energyType, area2 <= 0);
+      const rf = r / 255, gf = g / 255, bf = b / 255;
+      const cBase = 9 * t;
+      colArr[cBase] = rf; colArr[cBase + 1] = gf; colArr[cBase + 2] = bf;
+      colArr[cBase + 3] = rf; colArr[cBase + 4] = gf; colArr[cBase + 5] = bf;
+      colArr[cBase + 6] = rf; colArr[cBase + 7] = gf; colArr[cBase + 8] = bf;
+    }
+    uvAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+  }
+
+  syncOptions(opts) {
+    if (this.mesh) this.mesh.material = opts.shadeMode === 'checker' ? this.matChecker : this.matDistortion;
+    if (this.wire) this.wire.visible = opts.showWireframe;
+    if (this.seam) this.seam.visible = opts.showSeam;
+  }
+
+  resize() {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    if (w <= 1 || h <= 1) return;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h, true);
+  }
+
+  render() {
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+  }
+}
+
+// ============================================================================
 // Application State
 // ============================================================================
+
+const urlParams = new URLSearchParams(window.location.search);
+const initialPreset = urlParams.get('preset') || 'spot';
+const initialCompare = urlParams.get('compare') === '1' || urlParams.get('compare') === 'true';
 
 const state = {
   lang: 'en',
   theme: document.documentElement.getAttribute('data-theme') || 'light',
-  preset: 'spot',
-  customObj: null, // { name, text }
-  method: 'neural', // 'neural' | 'diag_newton'
-  energyType: 'sd', // 'sd' | 'arap' | 'untangle'
+  preset: initialPreset,
+  customObj: null,
+  compareMode: initialCompare,
+  compareView: 'uv', // 'uv' | '3d' (what both panes display in Split Compare mode)
+  method: 'neural',
+  energyType: 'sd',
   useBoundaryRepulsion: false,
-  shadeMode: 'checker', // 'checker' | 'distortion'
+  shadeMode: 'checker',
   showWireframe: false,
   showSeam: true,
   uvScale: 1.5,
   running: false,
-  meshData: null, // { V, F, U, boundaryLoop, triEnergy, numVertices, numFaces, name, wasCut }
-  history: [], // [{ iter, energy }]
-  prevHistory: null, // { label, points: [{ iter, energy }] }
-  prevMeshKey: '',
-  // 2D UV pan/zoom camera
+  meshData: null,
+  history: [],
+  baseHistory: [],
+  lastStats: null,
+  lastBaseStats: null,
   uvCam: { cx: 0, cy: 0, scale: 1.0, userMoved: false },
 };
 
 // ============================================================================
-// Three.js 3D Surface Viewport
+// Viewports Initialization & Camera Synchronization
 // ============================================================================
 
-const el3d = document.getElementById('view3d');
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.06;
-el3d.appendChild(renderer.domElement);
+const left3D = new Surface3DView(document.getElementById('view3dLeft'));
+const right3D = new Surface3DView(document.getElementById('view3dRight'));
+const leftUV = document.getElementById('uvCanvasLeft');
+const rightUV = document.getElementById('uvCanvasRight');
 
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 100);
-camera.position.set(0, 0.45, 2.3);
-
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = true;
-controls.dampingFactor = 0.07;
-controls.minDistance = 0.2;
-controls.maxDistance = 12.0;
-
-// Clean studio 3-point lighting
-const hemiLight = new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 1.05);
-scene.add(hemiLight);
-const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-keyLight.position.set(2.5, 4.0, 3.0);
-scene.add(keyLight);
-const fillLight = new THREE.DirectionalLight(0xdbeafe, 0.55);
-fillLight.position.set(-3.0, 1.5, -2.0);
-scene.add(fillLight);
-const rimLight = new THREE.DirectionalLight(0xfef3c7, 0.35);
-rimLight.position.set(0.0, -2.5, -3.0);
-scene.add(rimLight);
-
-const checkerTexture = makeCheckerTexture();
-const matChecker = new THREE.MeshStandardMaterial({
-  map: checkerTexture,
-  roughness: 0.46,
-  metalness: 0.04,
-  side: THREE.DoubleSide,
-  polygonOffset: true,
-  polygonOffsetFactor: 1,
-  polygonOffsetUnits: 1,
-});
-const matDistortion = new THREE.MeshStandardMaterial({
-  vertexColors: true,
-  roughness: 0.52,
-  metalness: 0.03,
-  side: THREE.DoubleSide,
-  polygonOffset: true,
-  polygonOffsetFactor: 1,
-  polygonOffsetUnits: 1,
-});
-const matWire = new THREE.MeshBasicMaterial({
-  color: 0x0f172a,
-  wireframe: true,
-  transparent: true,
-  opacity: 0.14,
-});
-const matSeam = new THREE.LineBasicMaterial({
-  color: 0xea4335,
-  linewidth: 2,
-});
-
-let meshGroup = new THREE.Group();
-scene.add(meshGroup);
-let threeMesh = null;
-let threeWire = null;
-let threeSeam = null;
-let geomNonIndexed = null;
-
-function sync3DTheme() {
-  const dark = state.theme === 'dark';
-  scene.background = new THREE.Color(dark ? 0x1a1c20 : 0xf4f6f9);
-  matWire.color.setHex(dark ? 0xe2e8f0 : 0x0f172a);
-  matWire.opacity = dark ? 0.16 : 0.13;
-  hemiLight.intensity = dark ? 0.92 : 1.05;
+let syncing3D = false;
+function syncCameras(src, dst) {
+  if (syncing3D) return;
+  syncing3D = true;
+  dst.camera.position.copy(src.camera.position);
+  dst.camera.quaternion.copy(src.camera.quaternion);
+  dst.controls.target.copy(src.controls.target);
+  dst.controls.update();
+  syncing3D = false;
 }
-
-function rebuild3DMesh(data, refitCamera = true) {
-  meshGroup.clear();
-  if (geomNonIndexed) geomNonIndexed.dispose();
-
-  const { V, F, U, boundaryLoop, triEnergy, numFaces: M } = data;
-  // Non-indexed triangle soup so per-triangle distortion colors are crisp flat-shaded per face
-  const pos = new Float32Array(M * 9);
-  const uv = new Float32Array(M * 6);
-  const col = new Float32Array(M * 9);
-
-  let minX = Infinity, maxX = -Infinity;
-  let minY = Infinity, maxY = -Infinity;
-  let minZ = Infinity, maxZ = -Infinity;
-
-  for (let t = 0; t < M; t++) {
-    const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
-    const verts = [i0, i1, i2];
-    for (let k = 0; k < 3; k++) {
-      const v = verts[k];
-      const x = V[3 * v], y = V[3 * v + 1], z = V[3 * v + 2];
-      const pIdx = 9 * t + 3 * k;
-      pos[pIdx] = x; pos[pIdx + 1] = y; pos[pIdx + 2] = z;
-      if (x < minX) minX = x; if (x > maxX) maxX = x;
-      if (y < minY) minY = y; if (y > maxY) maxY = y;
-      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-    }
-  }
-
-  geomNonIndexed = new THREE.BufferGeometry();
-  geomNonIndexed.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geomNonIndexed.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  geomNonIndexed.setAttribute('color', new THREE.BufferAttribute(col, 3));
-
-  // Compute smooth vertex normals averaged per original vertex so 3D shading looks silky smooth!
-  const vNorm = new Float32Array(data.numVertices * 3);
-  for (let t = 0; t < M; t++) {
-    const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
-    const e1x = V[3 * i1] - V[3 * i0], e1y = V[3 * i1 + 1] - V[3 * i0 + 1], e1z = V[3 * i1 + 2] - V[3 * i0 + 2];
-    const e2x = V[3 * i2] - V[3 * i0], e2y = V[3 * i2 + 1] - V[3 * i0 + 1], e2z = V[3 * i2 + 2] - V[3 * i0 + 2];
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    for (const v of [i0, i1, i2]) {
-      vNorm[3 * v] += nx; vNorm[3 * v + 1] += ny; vNorm[3 * v + 2] += nz;
-    }
-  }
-  for (let i = 0; i < data.numVertices; i++) {
-    const nx = vNorm[3 * i], ny = vNorm[3 * i + 1], nz = vNorm[3 * i + 2];
-    const len = Math.hypot(nx, ny, nz) || 1;
-    vNorm[3 * i] = nx / len; vNorm[3 * i + 1] = ny / len; vNorm[3 * i + 2] = nz / len;
-  }
-  const nArr = new Float32Array(M * 9);
-  for (let t = 0; t < M; t++) {
-    const verts = [F[3 * t], F[3 * t + 1], F[3 * t + 2]];
-    for (let k = 0; k < 3; k++) {
-      const v = verts[k];
-      nArr[9 * t + 3 * k] = vNorm[3 * v];
-      nArr[9 * t + 3 * k + 1] = vNorm[3 * v + 1];
-      nArr[9 * t + 3 * k + 2] = vNorm[3 * v + 2];
-    }
-  }
-  geomNonIndexed.setAttribute('normal', new THREE.BufferAttribute(nArr, 3));
-
-  threeMesh = new THREE.Mesh(geomNonIndexed, state.shadeMode === 'checker' ? matChecker : matDistortion);
-  meshGroup.add(threeMesh);
-
-  threeWire = new THREE.Mesh(geomNonIndexed, matWire);
-  threeWire.visible = state.showWireframe;
-  meshGroup.add(threeWire);
-
-  // Boundary / Seam Loop in 3D
-  const B = boundaryLoop.length;
-  const seamPos = new Float32Array((B + 1) * 3);
-  for (let i = 0; i <= B; i++) {
-    const v = boundaryLoop[i % B];
-    // Slight normal offset so boundary line never z-fights
-    seamPos[3 * i] = V[3 * v] + vNorm[3 * v] * 0.0012;
-    seamPos[3 * i + 1] = V[3 * v + 1] + vNorm[3 * v + 1] * 0.0012;
-    seamPos[3 * i + 2] = V[3 * v + 2] + vNorm[3 * v + 2] * 0.0012;
-  }
-  const seamGeom = new THREE.BufferGeometry();
-  seamGeom.setAttribute('position', new THREE.BufferAttribute(seamPos, 3));
-  threeSeam = new THREE.Line(seamGeom, matSeam);
-  threeSeam.visible = state.showSeam;
-  meshGroup.add(threeSeam);
-
-  update3DAttributes(data);
-
-  if (refitCamera) {
-    const cx = 0.5 * (minX + maxX);
-    const cy = 0.5 * (minY + maxY);
-    const cz = 0.5 * (minZ + maxZ);
-    const radius = 0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) || 0.5;
-    controls.target.set(cx, cy, cz);
-    const dist = radius * 2.45;
-    camera.position.set(cx + dist * 0.35, cy + dist * 0.28, cz + dist * 0.92);
-    camera.near = Math.max(0.002, radius * 0.01);
-    camera.far = radius * 40;
-    camera.updateProjectionMatrix();
-    controls.update();
-  }
-}
-
-function update3DAttributes(data) {
-  if (!geomNonIndexed) return;
-  const { F, U, triEnergy, numFaces: M } = data;
-  const uvAttr = geomNonIndexed.getAttribute('uv');
-  const colAttr = geomNonIndexed.getAttribute('color');
-  const uvArr = uvAttr.array;
-  const colArr = colAttr.array;
-  const scale = state.uvScale;
-
-  for (let t = 0; t < M; t++) {
-    const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
-    const u0x = U[2 * i0], u0y = U[2 * i0 + 1];
-    const u1x = U[2 * i1], u1y = U[2 * i1 + 1];
-    const u2x = U[2 * i2], u2y = U[2 * i2 + 1];
-
-    const uBase = 6 * t;
-    uvArr[uBase] = u0x * scale; uvArr[uBase + 1] = u0y * scale;
-    uvArr[uBase + 2] = u1x * scale; uvArr[uBase + 3] = u1y * scale;
-    uvArr[uBase + 4] = u2x * scale; uvArr[uBase + 5] = u2y * scale;
-
-    const area2 = (u1x - u0x) * (u2y - u0y) - (u1y - u0y) * (u2x - u0x);
-    const [r, g, b] = sampleDistortionRGB(triEnergy[t], state.energyType, area2 <= 0);
-    const rf = r / 255, gf = g / 255, bf = b / 255;
-    const cBase = 9 * t;
-    colArr[cBase] = rf; colArr[cBase + 1] = gf; colArr[cBase + 2] = bf;
-    colArr[cBase + 3] = rf; colArr[cBase + 4] = gf; colArr[cBase + 5] = bf;
-    colArr[cBase + 6] = rf; colArr[cBase + 7] = gf; colArr[cBase + 8] = bf;
-  }
-  uvAttr.needsUpdate = true;
-  colAttr.needsUpdate = true;
-}
+left3D.controls.addEventListener('change', () => {
+  if (state.compareMode && state.compareView === '3d') syncCameras(left3D, right3D);
+});
+right3D.controls.addEventListener('change', () => {
+  if (state.compareMode && state.compareView === '3d') syncCameras(right3D, left3D);
+});
 
 // ============================================================================
-// 2D UV Canvas Viewport (Interactive Pan / Zoom + Distortion & Boundary View)
+// 2D UV Canvas Renderer (Shared camera for synced Split Compare pan/zoom)
 // ============================================================================
-
-const uvCanvas = document.getElementById('uvCanvas');
-const uvCtx = uvCanvas.getContext('2d');
 
 function fitUVCamera(U, force = false) {
   if (!force && state.uvCam.userMoved) return;
@@ -346,58 +385,59 @@ function fitUVCamera(U, force = false) {
   const span = Math.max(maxX - minX, maxY - minY, 1e-4);
   state.uvCam.cx = 0.5 * (minX + maxX);
   state.uvCam.cy = 0.5 * (minY + maxY);
-  state.uvCam.scale = 0.78 / span; // fraction of min(w, h)
+  state.uvCam.scale = 0.76 / span;
 }
 
-function drawUVCanvas() {
-  const rect = uvCanvas.getBoundingClientRect();
+function drawSingleUVCanvas(canvas, U, triEnergy) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 1 || rect.height <= 1) return;
+  const ctx = canvas.getContext('2d');
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const W = Math.max(1, Math.round(rect.width * dpr));
   const H = Math.max(1, Math.round(rect.height * dpr));
-  if (uvCanvas.width !== W || uvCanvas.height !== H) {
-    uvCanvas.width = W;
-    uvCanvas.height = H;
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
   }
 
   const dark = state.theme === 'dark';
-  uvCtx.fillStyle = dark ? '#1a1c20' : '#f8fafc';
-  uvCtx.fillRect(0, 0, W, H);
+  ctx.fillStyle = dark ? '#1a1c20' : '#f8fafc';
+  ctx.fillRect(0, 0, W, H);
 
-  // Subtle background UV grid
   const minDim = Math.min(W, H);
   const pxScale = state.uvCam.scale * minDim;
   const toSX = (u) => W * 0.5 + (u - state.uvCam.cx) * pxScale;
   const toSY = (v) => H * 0.5 - (v - state.uvCam.cy) * pxScale;
 
-  uvCtx.save();
-  uvCtx.strokeStyle = dark ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.05)';
-  uvCtx.lineWidth = dpr;
+  // Subtle background grid
+  ctx.save();
+  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.05)';
+  ctx.lineWidth = dpr;
   const worldStep = Math.pow(2, Math.round(Math.log2(80 / Math.max(pxScale, 1e-6))));
   const leftW = state.uvCam.cx - (W * 0.5) / pxScale;
   const rightW = state.uvCam.cx + (W * 0.5) / pxScale;
   const botW = state.uvCam.cy - (H * 0.5) / pxScale;
   const topW = state.uvCam.cy + (H * 0.5) / pxScale;
-  uvCtx.beginPath();
+  ctx.beginPath();
   for (let gx = Math.floor(leftW / worldStep) * worldStep; gx <= rightW; gx += worldStep) {
-    const sx = toSX(gx);
-    uvCtx.moveTo(sx, 0); uvCtx.lineTo(sx, H);
+    const sx = toSX(gx); ctx.moveTo(sx, 0); ctx.lineTo(sx, H);
   }
   for (let gy = Math.floor(botW / worldStep) * worldStep; gy <= topW; gy += worldStep) {
-    const sy = toSY(gy);
-    uvCtx.moveTo(0, sy); uvCtx.lineTo(W, sy);
+    const sy = toSY(gy); ctx.moveTo(0, sy); ctx.lineTo(W, sy);
   }
-  uvCtx.stroke();
-  uvCtx.restore();
+  ctx.stroke();
+  ctx.restore();
 
   const data = state.meshData;
-  if (!data) return;
+  if (!data || !U || !triEnergy) return;
 
-  const { F, U, triEnergy, boundaryLoop, numFaces: M } = data;
+  const { F, boundaryLoop, numFaces: M } = data;
   const drawEdges = state.showWireframe || M <= 6500;
   const edgeAlpha = state.showWireframe ? (M > 10000 ? 0.25 : 0.42) : (M > 3500 ? 0.14 : 0.24);
-  uvCtx.lineWidth = Math.max(0.55, 0.75 * dpr * (M > 8000 ? 0.65 : 1.0));
+  ctx.lineWidth = Math.max(0.55, 0.75 * dpr * (M > 8000 ? 0.65 : 1.0));
   const strokeCol = dark ? `rgba(15,23,42,${edgeAlpha + 0.12})` : `rgba(15,23,42,${edgeAlpha})`;
 
+  const flippedTris = [];
   for (let t = 0; t < M; t++) {
     const i0 = F[3 * t], i1 = F[3 * t + 1], i2 = F[3 * t + 2];
     const u0x = U[2 * i0], u0y = U[2 * i0 + 1];
@@ -408,89 +448,116 @@ function drawUVCanvas() {
     const x2 = toSX(u2x), y2 = toSY(u2y);
 
     const area2 = (u1x - u0x) * (u2y - u0y) - (u1y - u0y) * (u2x - u0x);
-    const [r, g, b] = sampleDistortionRGB(triEnergy[t], state.energyType, area2 <= 0);
-    uvCtx.fillStyle = `rgb(${r},${g},${b})`;
-    uvCtx.beginPath();
-    uvCtx.moveTo(x0, y0);
-    uvCtx.lineTo(x1, y1);
-    uvCtx.lineTo(x2, y2);
-    uvCtx.closePath();
-    uvCtx.fill();
+    if (area2 <= 0) {
+      flippedTris.push(x0, y0, x1, y1, x2, y2);
+      continue;
+    }
+    const [r, g, b] = sampleDistortionRGB(triEnergy[t], state.energyType, false);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.closePath();
+    ctx.fill();
     if (drawEdges) {
-      uvCtx.strokeStyle = strokeCol;
-      uvCtx.stroke();
+      ctx.strokeStyle = strokeCol;
+      ctx.stroke();
     }
   }
 
-  // Highlight boundary loop
+  // Second pass: render flipped triangles ON TOP in vivid translucent magenta so foldovers never hide beneath valid faces
+  if (flippedTris.length > 0) {
+    ctx.fillStyle = 'rgba(233, 30, 99, 0.72)';
+    ctx.strokeStyle = 'rgba(136, 14, 79, 0.55)';
+    for (let i = 0; i < flippedTris.length; i += 6) {
+      ctx.beginPath();
+      ctx.moveTo(flippedTris[i], flippedTris[i + 1]);
+      ctx.lineTo(flippedTris[i + 2], flippedTris[i + 3]);
+      ctx.lineTo(flippedTris[i + 4], flippedTris[i + 5]);
+      ctx.closePath();
+      ctx.fill();
+      if (drawEdges) ctx.stroke();
+    }
+  }
+
   if (state.showSeam && boundaryLoop.length > 0) {
-    uvCtx.save();
-    uvCtx.strokeStyle = '#ea4335';
-    uvCtx.lineWidth = 2.0 * dpr;
-    uvCtx.lineJoin = 'round';
-    uvCtx.beginPath();
+    ctx.save();
+    ctx.strokeStyle = '#ea4335';
+    ctx.lineWidth = 2.0 * dpr;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
     for (let i = 0; i <= boundaryLoop.length; i++) {
       const v = boundaryLoop[i % boundaryLoop.length];
       const sx = toSX(U[2 * v]), sy = toSY(U[2 * v + 1]);
-      if (i === 0) uvCtx.moveTo(sx, sy);
-      else uvCtx.lineTo(sx, sy);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
     }
-    uvCtx.stroke();
-    uvCtx.restore();
+    ctx.stroke();
+    ctx.restore();
   }
 }
 
-// 2D UV pan & zoom interactions
-let uvDragging = false, uvLastX = 0, uvLastY = 0;
-uvCanvas.addEventListener('pointerdown', (e) => {
-  uvDragging = true;
-  uvLastX = e.clientX;
-  uvLastY = e.clientY;
-  uvCanvas.setPointerCapture(e.pointerId);
-});
-uvCanvas.addEventListener('pointermove', (e) => {
-  if (!uvDragging) return;
-  const dx = e.clientX - uvLastX;
-  const dy = e.clientY - uvLastY;
-  uvLastX = e.clientX;
-  uvLastY = e.clientY;
-  const rect = uvCanvas.getBoundingClientRect();
-  const minDim = Math.min(rect.width, rect.height);
-  const pxScale = state.uvCam.scale * minDim;
-  state.uvCam.cx -= dx / pxScale;
-  state.uvCam.cy += dy / pxScale;
-  state.uvCam.userMoved = true;
-  drawUVCanvas();
-});
-uvCanvas.addEventListener('pointerup', () => { uvDragging = false; });
-uvCanvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  const factor = Math.exp(-e.deltaY * 0.0014);
-  state.uvCam.scale = Math.max(0.05, Math.min(40, state.uvCam.scale * factor));
-  state.uvCam.userMoved = true;
-  drawUVCanvas();
-}, { passive: false });
-uvCanvas.addEventListener('dblclick', () => {
-  if (state.meshData) {
-    state.uvCam.userMoved = false;
-    fitUVCamera(state.meshData.U, true);
-    drawUVCanvas();
+function drawActiveUVCanvases() {
+  if (!state.meshData) return;
+  if (state.compareMode) {
+    if (state.compareView === 'uv') {
+      drawSingleUVCanvas(leftUV, state.meshData.U, state.meshData.triEnergy);
+      drawSingleUVCanvas(rightUV, state.meshData.baseU, state.meshData.baseTriEnergy);
+    }
+  } else {
+    drawSingleUVCanvas(rightUV, state.meshData.U, state.meshData.triEnergy);
   }
-});
+}
+
+function attachUVInteractions(canvas) {
+  let dragging = false, lx = 0, ly = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true; lx = e.clientX; ly = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly;
+    lx = e.clientX; ly = e.clientY;
+    const rect = canvas.getBoundingClientRect();
+    const pxScale = state.uvCam.scale * Math.min(rect.width, rect.height);
+    state.uvCam.cx -= dx / pxScale;
+    state.uvCam.cy += dy / pxScale;
+    state.uvCam.userMoved = true;
+    drawActiveUVCanvases();
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = Math.exp(-e.deltaY * 0.0014);
+    state.uvCam.scale = Math.max(0.05, Math.min(40, state.uvCam.scale * factor));
+    state.uvCam.userMoved = true;
+    drawActiveUVCanvases();
+  }, { passive: false });
+  canvas.addEventListener('dblclick', () => {
+    if (state.meshData) {
+      state.uvCam.userMoved = false;
+      fitUVCamera(state.meshData.U, true);
+      drawActiveUVCanvases();
+    }
+  });
+}
+attachUVInteractions(leftUV);
+attachUVInteractions(rightUV);
 
 // ============================================================================
-// Live Energy Convergence Sparkline (SVG)
+// Live Energy Convergence Chart (Single & Dual-Curve Split Race)
 // ============================================================================
 
 function drawSparkline() {
   const svg = document.getElementById('sparkSvg');
   if (!svg) return;
   const pts = state.history;
-  const prev = state.prevHistory;
+  const bPts = state.compareMode ? state.baseHistory : [];
   if (pts.length < 1) { svg.innerHTML = ''; return; }
 
-  const W = 230, H = 64, padL = 6, padR = 6, padT = 8, padB = 8;
-  const allPts = prev ? [...pts, ...prev.points] : pts;
+  const W = 260, H = 68, padL = 6, padR = 6, padT = 8, padB = 8;
+  const allPts = [...pts, ...bPts].filter((p) => Number.isFinite(p.energy));
   const maxIter = Math.max(10, ...allPts.map((p) => p.iter));
   const floorE = state.energyType === 'sd' ? 1.99 : 0.0;
   const ys = allPts.map((p) => Math.log10(Math.max(p.energy - floorE, 1e-4)));
@@ -504,31 +571,125 @@ function drawSparkline() {
     return H - padB - norm * (H - padT - padB);
   };
 
-  let html = '';
-  // Reference floor line
-  const yFloor = H - padB;
-  html += `<line x1="${padL}" y1="${yFloor}" x2="${W - padR}" y2="${yFloor}" stroke="currentColor" stroke-opacity="0.15" stroke-dasharray="3,3" />`;
+  let html = `<line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="currentColor" stroke-opacity="0.15" stroke-dasharray="3,3" />`;
 
-  if (prev && prev.points.length > 1) {
-    const dPrev = prev.points.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(p.iter).toFixed(1)},${mapY(p.energy).toFixed(1)}`).join(' ');
-    html += `<path d="${dPrev}" fill="none" stroke="var(--text-tertiary)" stroke-width="1.6" stroke-dasharray="4,3" opacity="0.75" />`;
+  if (bPts.length > 1) {
+    const dBase = bPts.filter((p) => Number.isFinite(p.energy))
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(p.iter).toFixed(1)},${mapY(p.energy).toFixed(1)}`).join(' ');
+    html += `<path d="${dBase}" fill="none" stroke="#f97316" stroke-width="2.0" stroke-dasharray="4,3" stroke-linecap="round" />`;
+    const lb = bPts[bPts.length - 1];
+    if (Number.isFinite(lb.energy)) {
+      html += `<circle cx="${mapX(lb.iter).toFixed(1)}" cy="${mapY(lb.energy).toFixed(1)}" r="3.0" fill="#f97316" />`;
+    }
   }
 
   if (pts.length > 1) {
     const dCur = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(p.iter).toFixed(1)},${mapY(p.energy).toFixed(1)}`).join(' ');
-    html += `<path d="${dCur}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`;
+    html += `<path d="${dCur}" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />`;
   }
   const last = pts[pts.length - 1];
-  html += `<circle cx="${mapX(last.iter).toFixed(1)}" cy="${mapY(last.energy).toFixed(1)}" r="3.2" fill="var(--accent)" />`;
+  html += `<circle cx="${mapX(last.iter).toFixed(1)}" cy="${mapY(last.energy).toFixed(1)}" r="3.4" fill="var(--accent)" />`;
   svg.innerHTML = html;
 
   const legend = document.getElementById('sparkLegend');
-  if (legend) {
-    const curName = state.method === 'neural' ? (state.lang === 'zh' ? '神经网络' : 'Neural') : 'DiagNewton';
-    legend.innerHTML = prev
-      ? `<span class="leg-cur">● ${curName}</span> <span class="leg-prev">╌ ${prev.label}</span>`
-      : `<span class="leg-cur">● ${curName}</span>`;
+  if (state.compareMode) {
+    const nLbl = state.lang === 'zh' ? '神经多重网格' : 'Neural';
+    const bLbl = state.lang === 'zh' ? '对角牛顿' : 'DiagNewton';
+    legend.innerHTML = `<span class="leg-cur">● ${nLbl}</span> <span class="leg-base">╌ ${bLbl}</span>`;
+  } else {
+    const curName = state.method === 'neural' ? (state.lang === 'zh' ? '神经多重网格' : 'Neural') : 'DiagNewton';
+    legend.innerHTML = `<span class="leg-cur">● ${curName}</span>`;
   }
+
+  // Live advantage callout badge in Split Compare mode
+  const advEl = document.getElementById('raceAdvantage');
+  if (state.compareMode && state.lastStats && state.lastBaseStats && state.lastStats.iter >= 3) {
+    const sn = state.lastStats;
+    const sb = state.lastBaseStats;
+    let badgeText = '';
+    if (state.energyType === 'untangle' && sb.numFlipped > sn.numFlipped) {
+      badgeText = state.lang === 'zh'
+        ? `神经 ${sn.numFlipped} 翻转 vs 局部 ${sb.numFlipped} 翻转`
+        : `${sn.numFlipped} flips vs. ${sb.numFlipped} flips`;
+    } else if (state.energyType === 'sd') {
+      const exN = Math.max(sn.pureEnergy - 2.0, 1e-4);
+      const exB = Math.max(sb.pureEnergy - 2.0, 1e-4);
+      const ratio = exB / exN;
+      if (ratio >= 1.25) {
+        badgeText = state.lang === 'zh'
+          ? `超额扭曲低 ${ratio.toFixed(1)}×`
+          : `${ratio.toFixed(1)}× lower distortion`;
+      }
+    } else if (sb.pureEnergy > sn.pureEnergy * 1.15) {
+      const ratio = sb.pureEnergy / Math.max(sn.pureEnergy, 1e-6);
+      badgeText = state.lang === 'zh'
+        ? `能量低 ${ratio.toFixed(1)}×`
+        : `${ratio.toFixed(1)}× lower energy`;
+    }
+    if (badgeText) {
+      advEl.textContent = badgeText;
+      advEl.classList.add('show');
+    } else {
+      advEl.classList.remove('show');
+    }
+  } else {
+    advEl.classList.remove('show');
+  }
+}
+
+// ============================================================================
+// Layout Mode Switching (Studio 3D|2D vs. Split Race Neural|Local)
+// ============================================================================
+
+function applyPaneVisibility() {
+  const isCompare = state.compareMode;
+  const show3DLeft = !isCompare || state.compareView === '3d';
+  const showUVLeft = isCompare && state.compareView === 'uv';
+  const show3DRight = isCompare && state.compareView === '3d';
+  const showUVRight = !isCompare || state.compareView === 'uv';
+
+  document.getElementById('view3dLeft').style.display = show3DLeft ? 'block' : 'none';
+  leftUV.style.display = showUVLeft ? 'block' : 'none';
+  document.getElementById('view3dRight').style.display = show3DRight ? 'block' : 'none';
+  rightUV.style.display = showUVRight ? 'block' : 'none';
+
+  // Show/hide Split Compare specific controls
+  document.getElementById('compareViewWrap').style.display = isCompare ? 'inline-flex' : 'none';
+  document.getElementById('singleSolverWrap').style.display = isCompare ? 'none' : 'inline-flex';
+  document.getElementById('btnCompare').classList.toggle('active', isCompare);
+  document.getElementById('sparkCard').classList.toggle('centered', isCompare);
+
+  // Update pane headers & hints
+  const leftTitle = document.getElementById('leftPaneTitle');
+  const rightTitle = document.getElementById('rightPaneTitle');
+  const leftHint = document.getElementById('leftPaneHint');
+  const rightHint = document.getElementById('rightPaneHint');
+
+  if (isCompare) {
+    leftTitle.innerHTML = `<span class="dot dot-neural"></span><span>${state.lang === 'zh' ? '神经多重网格' : 'Neural Multigrid'}</span>`;
+    rightTitle.innerHTML = `<span class="dot dot-base"></span><span>${state.lang === 'zh' ? '对角牛顿法 (局部基准)' : 'Diagonal Newton (Local)'}</span>`;
+    leftHint.textContent = state.compareView === '3d'
+      ? (state.lang === 'zh' ? '双侧同步旋转缩放' : 'Synchronized 3D orbit')
+      : (state.lang === 'zh' ? '双侧同步平移缩放 · 双击居中' : 'Synchronized UV pan & zoom · Double-click to fit');
+    rightHint.style.display = 'none';
+  } else {
+    leftTitle.textContent = state.lang === 'zh' ? '3D 曲面' : '3D Surface';
+    rightTitle.textContent = state.lang === 'zh' ? '2D UV 参数化' : '2D UV Parameterization';
+    leftHint.textContent = state.lang === 'zh' ? '左键旋转 · 滚轮缩放 · 可直接拖入任意 .obj 网格' : 'Drag to orbit · Scroll to zoom · Drop any .obj file here';
+    rightHint.style.display = '';
+    rightHint.textContent = state.lang === 'zh' ? '拖拽平移 · 滚轮缩放 · 双击自适应居中' : 'Drag to pan · Scroll to zoom · Double-click to fit';
+  }
+
+  document.getElementById('leftMetricBadge').style.display = isCompare ? 'inline-flex' : 'none';
+  document.getElementById('rightMetricBadge').style.display = isCompare ? 'inline-flex' : 'none';
+  document.getElementById('meshInfoBadge').style.display = isCompare ? 'none' : 'inline';
+
+  requestAnimationFrame(() => {
+    left3D.resize();
+    right3D.resize();
+    if (isCompare && state.compareView === '3d') syncCameras(left3D, right3D);
+    drawActiveUVCanvases();
+  });
 }
 
 // ============================================================================
@@ -545,7 +706,10 @@ function formatEnergy(e) {
   return e.toFixed(4);
 }
 
-function updateStatsUI(stats) {
+function updateStatsUI(stats, baseStats) {
+  state.lastStats = stats;
+  state.lastBaseStats = baseStats || null;
+
   document.getElementById('statIter').textContent = `${stats.iter}`;
   document.getElementById('statEnergy').textContent = `${formatEnergy(stats.eInit)} → ${formatEnergy(stats.pureEnergy)}`;
 
@@ -558,21 +722,24 @@ function updateStatsUI(stats) {
   crossEl.className = 'pill-val ' + (stats.numCrossings === 0 ? 'ok' : 'warn');
 
   document.getElementById('statSpeed').textContent = stats.dtMs > 0 ? `${stats.dtMs.toFixed(0)} ms/it` : '—';
+
+  if (state.compareMode && baseStats) {
+    const lBadge = document.getElementById('leftMetricBadge');
+    const rBadge = document.getElementById('rightMetricBadge');
+    const fLbl = state.lang === 'zh' ? '翻转' : 'flips';
+    lBadge.innerHTML = `E: <b>${formatEnergy(stats.pureEnergy)}</b> · <span class="${stats.numFlipped === 0 ? 'ok' : 'warn'}">${stats.numFlipped} ${fLbl}</span>`;
+    rBadge.innerHTML = `E: <b>${formatEnergy(baseStats.pureEnergy)}</b> · <span class="${baseStats.numFlipped === 0 ? 'ok' : 'warn'}">${baseStats.numFlipped} ${fLbl}</span>`;
+  }
 }
 
 function setStatus(msg, isError = false) {
   const el = document.getElementById('statusToast');
-  if (!msg) {
-    el.classList.remove('show', 'error');
-    return;
-  }
+  if (!msg) { el.classList.remove('show', 'error'); return; }
   el.textContent = msg;
   el.classList.toggle('error', isError);
   el.classList.add('show');
   clearTimeout(setStatus._t);
-  if (!isError) {
-    setStatus._t = setTimeout(() => el.classList.remove('show'), 4200);
-  }
+  if (!isError) setStatus._t = setTimeout(() => el.classList.remove('show'), 4200);
 }
 
 function syncPlayButton() {
@@ -589,21 +756,12 @@ function syncPlayButton() {
 
 function currentSolverOptions() {
   return {
+    compareMode: state.compareMode,
     method: state.method,
     energyType: state.energyType,
     useBoundaryRepulsion: state.useBoundaryRepulsion,
     maxIters: state.energyType === 'untangle' ? 100 : 120,
   };
-}
-
-function maybeSavePrevCurve(meshKey) {
-  if (state.prevMeshKey === meshKey && state.history.length > 3) {
-    const lbl = state.method === 'neural' ? 'Neural' : 'DiagNewton';
-    state.prevHistory = { label: lbl, points: state.history.slice() };
-  } else if (state.prevMeshKey !== meshKey) {
-    state.prevHistory = null;
-  }
-  state.prevMeshKey = meshKey;
 }
 
 worker.onmessage = (ev) => {
@@ -618,37 +776,52 @@ worker.onmessage = (ev) => {
       V: msg.V,
       F: msg.F,
       U: msg.U,
+      baseU: msg.baseU || null,
       boundaryLoop: msg.boundaryLoop,
       triEnergy: msg.triEnergy,
+      baseTriEnergy: msg.baseTriEnergy || null,
       numVertices: msg.numVertices,
       numFaces: msg.numFaces,
       wasCut: msg.wasCut,
     };
     state.history = [{ iter: 0, energy: msg.stats.pureEnergy }];
+    state.baseHistory = msg.baseStats ? [{ iter: 0, energy: msg.baseStats.pureEnergy }] : [];
     state.uvCam.userMoved = false;
     fitUVCamera(msg.U, true);
-    rebuild3DMesh(state.meshData, true);
-    drawUVCanvas();
-    updateStatsUI(msg.stats);
+
+    const viewOpts = {
+      shadeMode: state.shadeMode,
+      showWireframe: state.showWireframe,
+      showSeam: state.showSeam,
+      uvScale: state.uvScale,
+      energyType: state.energyType,
+    };
+    left3D.rebuild(msg.V, msg.F, msg.boundaryLoop, msg.numVertices, msg.numFaces, msg.U, msg.triEnergy, viewOpts, true);
+    if (msg.compareMode && msg.baseU) {
+      right3D.rebuild(msg.V, msg.F, msg.boundaryLoop, msg.numVertices, msg.numFaces, msg.baseU, msg.baseTriEnergy, viewOpts, true);
+      syncCameras(left3D, right3D);
+    }
+
+    applyPaneVisibility();
+    drawActiveUVCanvases();
+    updateStatsUI(msg.stats, msg.baseStats);
     drawSparkline();
 
     const meshBadge = document.getElementById('meshInfoBadge');
-    const cutTag = msg.wasCut
-      ? (state.lang === 'zh' ? ' · 已自动沿缝切开' : ' · Auto-cut seam')
-      : '';
+    const cutTag = msg.wasCut ? (state.lang === 'zh' ? ' · 自动切缝' : ' · Auto-cut seam') : '';
     meshBadge.textContent = `${msg.numVertices.toLocaleString()} V · ${msg.numFaces.toLocaleString()} F${cutTag}`;
 
     if (msg.numFaces > 22000) {
       setStatus(
         state.lang === 'zh'
-          ? `已加载较大网格 (${msg.numFaces.toLocaleString()} 面)：浏览器端纯前端逐代求解中，可随时暂停。`
-          : `Large mesh loaded (${msg.numFaces.toLocaleString()} faces): solving steadily step-by-step in browser.`
+          ? `已加载较大网格 (${msg.numFaces.toLocaleString()} 面)：浏览器端纯前端逐代求解中。`
+          : `Large mesh loaded (${msg.numFaces.toLocaleString()} faces): solving steadily in browser.`
       );
     } else if (msg.wasCut) {
       setStatus(
         state.lang === 'zh'
-          ? `检测到封闭亏格 0 网格，已自动沿直径路径切开为圆盘拓扑 (${msg.initMs.toFixed(0)} ms)。`
-          : `Closed genus-0 mesh detected — automatically cut along a diameter seam into a disk (${msg.initMs.toFixed(0)} ms).`
+          ? `封闭亏格 0 网格已自动沿直径路径切开为圆盘拓扑 (${msg.initMs.toFixed(0)} ms)。`
+          : `Closed genus-0 mesh auto-cut along a diameter seam (${msg.initMs.toFixed(0)} ms).`
       );
     } else {
       setStatus('');
@@ -660,10 +833,26 @@ worker.onmessage = (ev) => {
     state.meshData.U = msg.U;
     state.meshData.triEnergy = msg.triEnergy;
     state.history.push({ iter: msg.stats.iter, energy: msg.stats.pureEnergy });
+    if (msg.compareMode && msg.baseU && msg.baseStats) {
+      state.meshData.baseU = msg.baseU;
+      state.meshData.baseTriEnergy = msg.baseTriEnergy;
+      state.baseHistory.push({ iter: msg.baseStats.iter, energy: msg.baseStats.pureEnergy });
+    }
+
     fitUVCamera(msg.U, false);
-    update3DAttributes(state.meshData);
-    drawUVCanvas();
-    updateStatsUI(msg.stats);
+    const viewOpts = {
+      shadeMode: state.shadeMode,
+      showWireframe: state.showWireframe,
+      showSeam: state.showSeam,
+      uvScale: state.uvScale,
+      energyType: state.energyType,
+    };
+    left3D.updateAttributes(state.meshData.F, state.meshData.numFaces, msg.U, msg.triEnergy, viewOpts);
+    if (msg.compareMode && msg.baseU) {
+      right3D.updateAttributes(state.meshData.F, state.meshData.numFaces, msg.baseU, msg.baseTriEnergy, viewOpts);
+    }
+    drawActiveUVCanvases();
+    updateStatsUI(msg.stats, msg.baseStats);
     drawSparkline();
     return;
   }
@@ -693,24 +882,22 @@ worker.onmessage = (ev) => {
 function loadPreset(preset, autoStart = true) {
   state.preset = preset;
   state.customObj = null;
-  // Auto-select appropriate energy & bijectivity defaults for signature presets
   if (preset === 'flip_patch') {
     state.energyType = 'untangle';
     state.useBoundaryRepulsion = false;
     state.shadeMode = 'distortion';
+    if (state.compareMode) state.compareView = 'uv';
   } else if (preset === 'slit_saddle') {
     state.energyType = 'sd';
     state.useBoundaryRepulsion = true;
     state.shadeMode = 'distortion';
+    if (state.compareMode) state.compareView = 'uv';
   } else {
     if (state.energyType === 'untangle') state.energyType = 'sd';
-    if (preset === 'spot' || preset === 'ogre' || preset === 'bunny') {
-      state.useBoundaryRepulsion = false;
-      state.shadeMode = 'checker';
-    }
+    state.useBoundaryRepulsion = false;
+    state.shadeMode = 'checker';
   }
   syncControlInputs();
-  maybeSavePrevCurve(`preset:${preset}:${state.energyType}`);
   state.running = autoStart;
   syncPlayButton();
   setStatus(state.lang === 'zh' ? '正在初始化网格与 Tutte 嵌入...' : 'Preparing mesh & flip-free Tutte initialization...');
@@ -729,7 +916,6 @@ function loadUploadedOBJ(file) {
     state.shadeMode = 'checker';
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     syncControlInputs();
-    maybeSavePrevCurve(`custom:${name}`);
     state.running = true;
     syncPlayButton();
     setStatus(state.lang === 'zh' ? `正在解析 ${file.name}...` : `Parsing ${file.name} & computing Tutte initialization...`);
@@ -738,9 +924,7 @@ function loadUploadedOBJ(file) {
   reader.readAsText(file);
 }
 
-function resetAndRun(autoStart = false) {
-  const key = state.customObj ? `custom:${state.customObj.name}` : `preset:${state.preset}:${state.energyType}`;
-  maybeSavePrevCurve(key);
+function resetAndRun(autoStart = true) {
   state.running = autoStart;
   syncPlayButton();
   worker.postMessage({ type: 'reset', options: currentSolverOptions(), autoStart });
@@ -758,9 +942,12 @@ function syncControlInputs() {
   document.querySelectorAll('.shade-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.shade === state.shadeMode);
   });
-  if (threeMesh) threeMesh.material = state.shadeMode === 'checker' ? matChecker : matDistortion;
-  if (threeWire) threeWire.visible = state.showWireframe;
-  if (threeSeam) threeSeam.visible = state.showSeam;
+  document.querySelectorAll('.cview-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.cview === state.compareView);
+  });
+  const viewOpts = { shadeMode: state.shadeMode, showWireframe: state.showWireframe, showSeam: state.showSeam };
+  left3D.syncOptions(viewOpts);
+  right3D.syncOptions(viewOpts);
 }
 
 // ============================================================================
@@ -769,6 +956,20 @@ function syncControlInputs() {
 
 document.querySelectorAll('.preset-chip').forEach((btn) => {
   btn.addEventListener('click', () => loadPreset(btn.dataset.preset, true));
+});
+
+document.getElementById('btnCompare').addEventListener('click', () => {
+  state.compareMode = !state.compareMode;
+  applyPaneVisibility();
+  resetAndRun(true);
+});
+
+document.querySelectorAll('.cview-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.compareView = btn.dataset.cview;
+    syncControlInputs();
+    applyPaneVisibility();
+  });
 });
 
 document.getElementById('btnPlay').addEventListener('click', () => {
@@ -795,19 +996,8 @@ document.getElementById('btnExport').addEventListener('click', () => {
 });
 
 document.getElementById('selMethod').addEventListener('change', (e) => {
-  const prevMethod = state.method;
-  const key = state.customObj ? `custom:${state.customObj.name}` : `preset:${state.preset}:${state.energyType}`;
-  if (state.history.length > 3) {
-    state.prevHistory = {
-      label: prevMethod === 'neural' ? 'Neural' : 'DiagNewton',
-      points: state.history.slice(),
-    };
-    state.prevMeshKey = key;
-  }
   state.method = e.target.value;
-  state.running = true;
-  syncPlayButton();
-  worker.postMessage({ type: 'reset', options: currentSolverOptions(), autoStart: true });
+  resetAndRun(true);
 });
 
 document.getElementById('selEnergy').addEventListener('change', (e) => {
@@ -824,28 +1014,34 @@ document.querySelectorAll('.shade-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.shadeMode = btn.dataset.shade;
     syncControlInputs();
-    drawUVCanvas();
+    drawActiveUVCanvases();
   });
 });
 
 document.getElementById('chkWire').addEventListener('change', (e) => {
   state.showWireframe = e.target.checked;
-  if (threeWire) threeWire.visible = state.showWireframe;
-  drawUVCanvas();
+  syncControlInputs();
+  drawActiveUVCanvases();
 });
 
 document.getElementById('chkSeam').addEventListener('change', (e) => {
   state.showSeam = e.target.checked;
-  if (threeSeam) threeSeam.visible = state.showSeam;
-  drawUVCanvas();
+  syncControlInputs();
+  drawActiveUVCanvases();
 });
 
 document.getElementById('rngUvScale').addEventListener('input', (e) => {
   state.uvScale = parseFloat(e.target.value);
-  if (state.meshData) update3DAttributes(state.meshData);
+  if (state.meshData) {
+    const viewOpts = { uvScale: state.uvScale, energyType: state.energyType };
+    left3D.updateAttributes(state.meshData.F, state.meshData.numFaces, state.meshData.U, state.meshData.triEnergy, viewOpts);
+    if (state.compareMode && state.meshData.baseU) {
+      right3D.updateAttributes(state.meshData.F, state.meshData.numFaces, state.meshData.baseU, state.meshData.baseTriEnergy, viewOpts);
+    }
+  }
 });
 
-// File upload & Drag-and-Drop anywhere
+// File upload & Drag-and-Drop
 const fileInput = document.getElementById('objFileInput');
 document.getElementById('btnUpload').addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', (e) => {
@@ -857,11 +1053,7 @@ fileInput.addEventListener('change', (e) => {
 
 const dropOverlay = document.getElementById('dropOverlay');
 let dragCounter = 0;
-window.addEventListener('dragenter', (e) => {
-  e.preventDefault();
-  dragCounter++;
-  dropOverlay.classList.add('active');
-});
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragCounter++; dropOverlay.classList.add('active'); });
 window.addEventListener('dragover', (e) => { e.preventDefault(); });
 window.addEventListener('dragleave', () => {
   dragCounter = Math.max(0, dragCounter - 1);
@@ -881,13 +1073,14 @@ window.addEventListener('drop', (e) => {
   }
 });
 
-// Theme & Language toggles (synced with homepage localStorage)
+// Theme & Language toggles
 function applyTheme(t) {
   state.theme = t;
   document.documentElement.setAttribute('data-theme', t);
   try { localStorage.setItem('theme', t); } catch {}
-  sync3DTheme();
-  drawUVCanvas();
+  left3D.setTheme(t === 'dark');
+  right3D.setTheme(t === 'dark');
+  drawActiveUVCanvases();
 }
 
 document.getElementById('btnTheme').addEventListener('click', () => {
@@ -902,6 +1095,8 @@ function applyLang(lang) {
   });
   document.getElementById('btnLang').textContent = lang === 'zh' ? 'EN' : '中文';
   syncPlayButton();
+  applyPaneVisibility();
+  if (state.lastStats) updateStatsUI(state.lastStats, state.lastBaseStats);
   drawSparkline();
 }
 
@@ -911,24 +1106,23 @@ document.getElementById('btnLang').addEventListener('click', () => {
 
 // Resize & Render Loop
 function handleResize() {
-  const w = Math.max(1, el3d.clientWidth);
-  const h = Math.max(1, el3d.clientHeight);
-  camera.aspect = w / h;
-  camera.updateProjectionMatrix();
-  renderer.setSize(w, h, true);
-  drawUVCanvas();
+  left3D.resize();
+  right3D.resize();
+  drawActiveUVCanvases();
 }
 window.addEventListener('resize', handleResize);
-new ResizeObserver(handleResize).observe(el3d);
+new ResizeObserver(handleResize).observe(document.querySelector('.stage'));
 
 function animate() {
   requestAnimationFrame(animate);
-  controls.update();
-  renderer.render(scene, camera);
+  if (!state.compareMode || state.compareView === '3d') left3D.render();
+  if (state.compareMode && state.compareView === '3d') right3D.render();
 }
 
 // Boot
-sync3DTheme();
+left3D.setTheme(state.theme === 'dark');
+right3D.setTheme(state.theme === 'dark');
+applyPaneVisibility();
 handleResize();
 syncPlayButton();
 animate();
