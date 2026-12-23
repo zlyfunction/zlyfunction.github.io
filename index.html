@@ -1985,10 +1985,21 @@
 
             <!-- Pub NePO -->
             <div class="pub-item">
-                <div class="pub-thumb-wrap">
+                <div class="pub-thumb-wrap pub-thumb-wrap--has-fig" onclick="togglePubFig(this)"
+                    title="Hover or tap to preview paper">
                     <img class="pub-thumb" src="./assets/pub-nepo.webp"
                         alt="NePO: Matrix-Free Multilevel Preconditioning and Learned Optimization for Injective Surface Parameterization"
                         width="160" height="160" loading="lazy" decoding="async">
+                    <img class="pub-thumb-fig" src="./assets/paper-nepo.webp" alt="Paper preview: NePO" width="160"
+                        height="160" loading="lazy" decoding="async">
+                    <span class="pub-thumb-badge">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                            <polyline points="14 2 14 8 20 8" />
+                        </svg>
+                        <span data-en="Paper" data-zh="论文">Paper</span>
+                    </span>
                 </div>
                 <div class="pub-details">
                     <p class="pub-title">NePO: Matrix-Free Multilevel Preconditioning and Learned Optimization for
@@ -2000,6 +2011,26 @@
                     <div class="pub-buttons">
                         <a class="pub-btn" href="https://arxiv.org/pdf/2612.29053" target="_blank" data-en="Paper"
                             data-zh="论文">Paper</a>
+                        <a class="pub-btn" href="https://zlyfunction.github.io/nepo/" target="_blank"
+                            data-en="Project" data-zh="项目主页">Project</a>
+                        <a class="pub-btn" href="https://github.com/zlyfunction/nepo" target="_blank" data-en="Code"
+                            data-zh="代码">Code</a>
+                        <button class="pub-btn" onclick="toggleAbstract('abstractNepo', this)" aria-expanded="false"
+                            data-en="Abstract" data-zh="摘要">Abstract</button>
+                    </div>
+                    <div id="abstractNepo" class="abstract">
+                        <ul>
+                            <li>Standard low-distortion parameterization solvers such as SLIM and Composite Majorization
+                                rely on CPU sparse direct factorizations that scale superlinearly, while matrix-free GPU
+                                alternatives converge slowly on curved surfaces.</li>
+                            <li>We study a matrix-free multilevel framework with two complementary components: a
+                                seam-triangle diagonal Galerkin BPX preconditioner, and NePO (Neural Parameterization
+                                Optimizer), an unsupervised learned multigrid optimizer.</li>
+                            <li>The exact block diagonal of the Galerkin Hessian across all levels reduces to O(F)
+                                scatter additions over seam triangles alone, with no sparse matrices.</li>
+                            <li>A 113.7K-parameter model, trained in 823 s on small synthetic grids only, generalizes
+                                zero-shot to unseen real meshes, ARAP distortion, and foldover untangling.</li>
+                        </ul>
                     </div>
                 </div>
             </div>
